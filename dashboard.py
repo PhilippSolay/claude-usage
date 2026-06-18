@@ -248,6 +248,32 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .show-more-link { color: var(--blue); text-decoration: none; font-size: 12px; cursor: pointer; }
   .show-more-link:hover { text-decoration: underline; }
 
+  .group-actions { display: flex; gap: 6px; }
+  .group-empty { color: var(--muted); font-size: 13px; padding: 8px 0; }
+  .group-projects-cell { color: var(--muted); font-size: 12px; max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .modal-backdrop { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.55); z-index: 100; align-items: center; justify-content: center; padding: 20px; }
+  .modal-backdrop.open { display: flex; }
+  .modal { background: var(--card); border: 1px solid var(--border); border-radius: 10px; width: 100%; max-width: 520px; max-height: 90vh; display: flex; flex-direction: column; }
+  .modal-header { padding: 16px 20px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; }
+  .modal-header h3 { margin: 0; font-size: 14px; font-weight: 600; color: var(--text); }
+  .modal-close { background: none; border: none; color: var(--muted); font-size: 18px; cursor: pointer; line-height: 1; }
+  .modal-close:hover { color: var(--text); }
+  .modal-body { padding: 16px 20px; overflow-y: auto; flex: 1; }
+  .modal-body label.field-label { display: block; font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 6px; }
+  .modal-body input[type=text] { width: 100%; background: var(--raised); border: 1px solid var(--border); color: var(--text); padding: 8px 10px; border-radius: 6px; font-size: 13px; box-sizing: border-box; }
+  .modal-body input[type=text]:focus { outline: none; border-color: var(--accent); }
+  .modal-projects { margin-top: 14px; border: 1px solid var(--border); border-radius: 6px; max-height: 280px; overflow-y: auto; }
+  .modal-projects .proj-row { display: flex; align-items: center; gap: 8px; padding: 6px 10px; font-size: 13px; border-bottom: 1px solid var(--border); }
+  .modal-projects .proj-row:last-child { border-bottom: none; }
+  .modal-projects .proj-row.disabled { color: var(--muted); }
+  .modal-projects .proj-row .taken-tag { margin-left: auto; font-size: 11px; color: var(--muted); font-style: italic; }
+  .modal-footer { padding: 12px 20px; border-top: 1px solid var(--border); display: flex; justify-content: flex-end; gap: 8px; }
+  .modal-btn { background: var(--card); border: 1px solid var(--border); color: var(--text); padding: 6px 14px; border-radius: 6px; cursor: pointer; font-size: 12px; }
+  .modal-btn:hover { border-color: var(--accent); }
+  .modal-btn.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
+  .modal-btn.primary:hover { filter: brightness(1.1); }
+  .modal-error { color: var(--red, #d97171); font-size: 12px; margin-top: 8px; min-height: 16px; }
+
   footer { border-top: 1px solid var(--border); padding: 20px 24px; margin-top: 8px; }
   .footer-content { max-width: 1400px; margin: 0 auto; }
   .footer-content p { color: var(--muted); font-size: 12px; line-height: 1.7; margin-bottom: 4px; }
@@ -352,6 +378,29 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <div class="table-foot" id="sessions-foot"></div>
   </div>
   <div class="table-card">
+    <div class="section-header">
+      <div class="section-title">Cost by Group</div>
+      <div style="display:flex; gap:6px;">
+        <button class="export-btn" onclick="openGroupEditor(null)" title="Create a new group">+ New Group</button>
+        <button class="export-btn" onclick="exportGroupsCSV()" title="Export groups to CSV">&#x2913; CSV</button>
+      </div>
+    </div>
+    <div id="group-cost-empty" class="group-empty">No groups yet. Click <strong>+ New Group</strong> to bundle projects.</div>
+    <table id="group-cost-table" style="display:none;">
+      <thead><tr>
+        <th>Group</th>
+        <th>Projects</th>
+        <th>Sessions</th>
+        <th>Turns</th>
+        <th>Input</th>
+        <th>Output</th>
+        <th>Est. Cost</th>
+        <th></th>
+      </tr></thead>
+      <tbody id="group-cost-body"></tbody>
+    </table>
+  </div>
+  <div class="table-card">
     <div class="section-header"><div class="section-title">Cost by Project</div><button class="export-btn" onclick="exportProjectsCSV()" title="Export all projects to CSV">&#x2913; CSV</button></div>
     <table>
       <thead><tr>
@@ -386,7 +435,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
 <footer>
   <div class="footer-content">
-    <p>Cost estimates based on Anthropic API pricing (<a href="https://claude.com/pricing#api" target="_blank">claude.com/pricing#api</a>) as of May 2026. Only models containing <em>opus</em>, <em>sonnet</em>, or <em>haiku</em> in the name are included in cost calculations. Actual costs for Max/Pro subscribers differ from API pricing.</p>
+    <p>Cost estimates based on Anthropic API pricing (<a href="https://claude.com/pricing#api" target="_blank">claude.com/pricing#api</a>) as of May 2026. Only models containing <em>fable</em>, <em>opus</em>, <em>sonnet</em>, or <em>haiku</em> in the name are included in cost calculations. Actual costs for Max/Pro subscribers differ from API pricing.</p>
     <p>
       GitHub: <a href="https://github.com/phuryn/claude-usage" target="_blank">https://github.com/phuryn/claude-usage</a>
       &nbsp;&middot;&nbsp;
@@ -396,6 +445,26 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </p>
   </div>
 </footer>
+
+<div id="group-modal" class="modal-backdrop" onclick="if(event.target===this)closeGroupEditor()">
+  <div class="modal" role="dialog" aria-labelledby="group-modal-title">
+    <div class="modal-header">
+      <h3 id="group-modal-title">New Group</h3>
+      <button class="modal-close" onclick="closeGroupEditor()" aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <label class="field-label" for="group-name-input">Group name</label>
+      <input id="group-name-input" type="text" placeholder="e.g. TrueSelf" maxlength="60" />
+      <label class="field-label" style="margin-top:14px;">Projects</label>
+      <div id="modal-projects" class="modal-projects"></div>
+      <div id="group-modal-error" class="modal-error"></div>
+    </div>
+    <div class="modal-footer">
+      <button class="modal-btn" onclick="closeGroupEditor()">Cancel</button>
+      <button class="modal-btn primary" onclick="saveGroupFromEditor()">Save</button>
+    </div>
+  </div>
+</div>
 
 <script>
 // ── Helpers ────────────────────────────────────────────────────────────────
@@ -421,7 +490,66 @@ let lastFilteredSessions = [];
 let lastByModel = [];
 let lastByProject = [];
 let lastByProjectBranch = [];
+let lastByGroup = [];
 let sessionSortDir = 'desc';
+
+// ── Project groups (localStorage-backed) ──────────────────────────────────
+const GROUPS_LS_KEY = 'cu_project_groups_v1';
+let projectGroups = loadGroups();
+let editingGroupId = null;
+
+function loadGroups() {
+  try {
+    const raw = localStorage.getItem(GROUPS_LS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(g => g && typeof g.name === 'string' && Array.isArray(g.projects));
+  } catch (e) { return []; }
+}
+function saveGroups() {
+  try { localStorage.setItem(GROUPS_LS_KEY, JSON.stringify(projectGroups)); } catch (e) {}
+}
+function genGroupId() {
+  return 'g_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+}
+function projectToGroupMap(excludeId) {
+  const m = {};
+  for (const g of projectGroups) {
+    if (g.id === excludeId) continue;
+    for (const p of g.projects) m[p] = g;
+  }
+  return m;
+}
+function allKnownProjects() {
+  if (!rawData || !rawData.sessions_all) return [];
+  const set = new Set();
+  for (const s of rawData.sessions_all) set.add(s.project);
+  return Array.from(set).sort((a, b) => a.localeCompare(b));
+}
+function aggregateGroups(byProject) {
+  const idx = {};
+  for (const p of byProject) idx[p.project] = p;
+  return projectGroups.map(g => {
+    const totals = {
+      id: g.id, name: g.name, projects: g.projects.slice(),
+      input: 0, output: 0, cache_read: 0, cache_creation: 0,
+      turns: 0, sessions: 0, cost: 0, project_count: 0,
+    };
+    for (const name of g.projects) {
+      const p = idx[name]; if (!p) continue;
+      totals.input          += p.input;
+      totals.output         += p.output;
+      totals.cache_read     += p.cache_read;
+      totals.cache_creation += p.cache_creation;
+      totals.turns          += p.turns;
+      totals.sessions       += p.sessions;
+      totals.cost           += p.cost;
+      totals.project_count++;
+    }
+    return totals;
+  }).sort((a, b) => b.cost - a.cost);
+}
 
 // Tables reveal rows in steps: 10 -> 25 -> 50, capped at 50 because rendering
 // more than that visibly hurts performance. Past 50 the footer offers a
@@ -485,21 +613,22 @@ function tzDisplayName(tzMode) {
 
 // ── Pricing (Anthropic API, April 2026) ────────────────────────────────────
 const PRICING = {
-  'claude-opus-4-7':   { input:  5.00, output: 25.00, cache_write:  6.25, cache_read: 0.50 },
-  'claude-opus-4-6':   { input:  5.00, output: 25.00, cache_write:  6.25, cache_read: 0.50 },
-  'claude-opus-4-5':   { input:  5.00, output: 25.00, cache_write:  6.25, cache_read: 0.50 },
-  'claude-sonnet-4-7': { input:  3.00, output: 15.00, cache_write:  3.75, cache_read: 0.30 },
-  'claude-sonnet-4-6': { input:  3.00, output: 15.00, cache_write:  3.75, cache_read: 0.30 },
-  'claude-sonnet-4-5': { input:  3.00, output: 15.00, cache_write:  3.75, cache_read: 0.30 },
-  'claude-haiku-4-7':  { input:  1.00, output:  5.00, cache_write:  1.25, cache_read: 0.10 },
-  'claude-haiku-4-6':  { input:  1.00, output:  5.00, cache_write:  1.25, cache_read: 0.10 },
-  'claude-haiku-4-5':  { input:  1.00, output:  5.00, cache_write:  1.25, cache_read: 0.10 },
+  'claude-fable-5':     { input: 10.00, output: 50.00, cache_write: 12.50, cache_read: 1.00 },
+  'claude-opus-4-7':    { input:  5.00, output: 25.00, cache_write:  6.25, cache_read: 0.50 },
+  'claude-opus-4-6':    { input:  5.00, output: 25.00, cache_write:  6.25, cache_read: 0.50 },
+  'claude-opus-4-5':    { input:  5.00, output: 25.00, cache_write:  6.25, cache_read: 0.50 },
+  'claude-sonnet-4-7':  { input:  3.00, output: 15.00, cache_write:  3.75, cache_read: 0.30 },
+  'claude-sonnet-4-6':  { input:  3.00, output: 15.00, cache_write:  3.75, cache_read: 0.30 },
+  'claude-sonnet-4-5':  { input:  3.00, output: 15.00, cache_write:  3.75, cache_read: 0.30 },
+  'claude-haiku-4-7':   { input:  1.00, output:  5.00, cache_write:  1.25, cache_read: 0.10 },
+  'claude-haiku-4-6':   { input:  1.00, output:  5.00, cache_write:  1.25, cache_read: 0.10 },
+  'claude-haiku-4-5':   { input:  1.00, output:  5.00, cache_write:  1.25, cache_read: 0.10 },
 };
 
 function isBillable(model) {
   if (!model) return false;
   const m = model.toLowerCase();
-  return m.includes('opus') || m.includes('sonnet') || m.includes('haiku');
+  return m.includes('fable') || m.includes('opus') || m.includes('sonnet') || m.includes('haiku');
 }
 
 function getPricing(model) {
@@ -509,6 +638,7 @@ function getPricing(model) {
     if (model.startsWith(key)) return PRICING[key];
   }
   const m = model.toLowerCase();
+  if (m.includes('fable'))  return PRICING['claude-fable-5'];
   if (m.includes('opus'))   return PRICING['claude-opus-4-7'];
   if (m.includes('sonnet')) return PRICING['claude-sonnet-4-6'];
   if (m.includes('haiku'))  return PRICING['claude-haiku-4-5'];
@@ -675,10 +805,11 @@ function setHourlyTZ(mode) {
 // ── Model filter ───────────────────────────────────────────────────────────
 function modelPriority(m) {
   const ml = m.toLowerCase();
-  if (ml.includes('opus'))   return 0;
-  if (ml.includes('sonnet')) return 1;
-  if (ml.includes('haiku'))  return 2;
-  return 3;
+  if (ml.includes('fable'))  return 0;
+  if (ml.includes('opus'))   return 1;
+  if (ml.includes('sonnet')) return 2;
+  if (ml.includes('haiku'))  return 3;
+  return 4;
 }
 
 function readURLModels(allModels) {
@@ -893,8 +1024,10 @@ function applyFilter() {
   lastByModel = byModel;
   lastByProject = sortProjects(byProject);
   lastByProjectBranch = sortProjectBranch(byProjectBranch);
+  lastByGroup = aggregateGroups(byProject);
   renderSessionsTable(lastFilteredSessions);
   renderModelCostTable(lastByModel);
+  renderGroupCostTable(lastByGroup);
   renderProjectCostTable(lastByProject);
   renderProjectBranchCostTable(lastByProjectBranch);
 }
@@ -1260,6 +1393,129 @@ function sortProjects(byProject) {
     if (av > bv) return projectSortDir === 'desc' ? -1 : 1;
     return 0;
   });
+}
+
+// ── Project groups: render + editor ───────────────────────────────────────
+function renderGroupCostTable(byGroup) {
+  const emptyEl = document.getElementById('group-cost-empty');
+  const tableEl = document.getElementById('group-cost-table');
+  if (!byGroup.length) {
+    emptyEl.style.display = '';
+    tableEl.style.display = 'none';
+    document.getElementById('group-cost-body').innerHTML = '';
+    return;
+  }
+  emptyEl.style.display = 'none';
+  tableEl.style.display = '';
+  document.getElementById('group-cost-body').innerHTML = byGroup.map(g => {
+    const projList = g.projects.length
+      ? g.projects.map(esc).join(', ')
+      : '<span class="muted">no projects</span>';
+    return `<tr>
+      <td><strong>${esc(g.name)}</strong></td>
+      <td class="group-projects-cell" title="${esc(g.projects.join(', '))}">${projList}</td>
+      <td class="num">${g.sessions}</td>
+      <td class="num">${fmt(g.turns)}</td>
+      <td class="num">${fmt(g.input)}</td>
+      <td class="num">${fmt(g.output)}</td>
+      <td class="cost">${fmtCost(g.cost)}</td>
+      <td><div class="group-actions">
+        <button class="export-btn" onclick="openGroupEditor('${g.id}')">Edit</button>
+        <button class="export-btn" onclick="deleteGroup('${g.id}')">Delete</button>
+      </div></td>
+    </tr>`;
+  }).join('');
+}
+
+function openGroupEditor(groupId) {
+  editingGroupId = groupId || null;
+  const existing = editingGroupId
+    ? projectGroups.find(g => g.id === editingGroupId)
+    : null;
+  document.getElementById('group-modal-title').textContent = existing ? 'Edit Group' : 'New Group';
+  document.getElementById('group-name-input').value = existing ? existing.name : '';
+  document.getElementById('group-modal-error').textContent = '';
+
+  const taken = projectToGroupMap(editingGroupId);
+  const selected = new Set(existing ? existing.projects : []);
+  const projects = allKnownProjects();
+  const listEl = document.getElementById('modal-projects');
+  if (!projects.length) {
+    listEl.innerHTML = '<div class="proj-row muted">No projects found yet. Scan first.</div>';
+  } else {
+    listEl.innerHTML = projects.map(name => {
+      const owner = taken[name];
+      const isTaken = !!owner;
+      const checked = selected.has(name) ? 'checked' : '';
+      const disabled = isTaken ? 'disabled' : '';
+      const tag = isTaken ? `<span class="taken-tag">in: ${esc(owner.name)}</span>` : '';
+      const cls = isTaken ? 'proj-row disabled' : 'proj-row';
+      return `<label class="${cls}">
+        <input type="checkbox" value="${esc(name)}" ${checked} ${disabled} />
+        <span>${esc(name)}</span>
+        ${tag}
+      </label>`;
+    }).join('');
+  }
+  document.getElementById('group-modal').classList.add('open');
+  setTimeout(() => document.getElementById('group-name-input').focus(), 0);
+}
+
+function closeGroupEditor() {
+  document.getElementById('group-modal').classList.remove('open');
+  editingGroupId = null;
+}
+
+function saveGroupFromEditor() {
+  const name = document.getElementById('group-name-input').value.trim();
+  const errEl = document.getElementById('group-modal-error');
+  if (!name) { errEl.textContent = 'Group name is required.'; return; }
+  const dup = projectGroups.find(g => g.name.toLowerCase() === name.toLowerCase() && g.id !== editingGroupId);
+  if (dup) { errEl.textContent = 'A group with this name already exists.'; return; }
+  const checks = document.querySelectorAll('#modal-projects input[type=checkbox]:not([disabled]):checked');
+  const selected = Array.from(checks).map(c => c.value);
+  if (editingGroupId) {
+    const g = projectGroups.find(x => x.id === editingGroupId);
+    if (g) { g.name = name; g.projects = selected; }
+  } else {
+    projectGroups.push({ id: genGroupId(), name, projects: selected });
+  }
+  saveGroups();
+  closeGroupEditor();
+  applyFilter();
+}
+
+function deleteGroup(id) {
+  const g = projectGroups.find(x => x.id === id);
+  if (!g) return;
+  if (!confirm('Delete group "' + g.name + '"? Projects are not affected.')) return;
+  projectGroups = projectGroups.filter(x => x.id !== id);
+  saveGroups();
+  applyFilter();
+}
+
+function exportGroupsCSV() {
+  const header = ['Group', 'Project', 'Sessions', 'Turns', 'Input', 'Output', 'Cache Read', 'Cache Creation', 'Est. Cost'];
+  const rows = [];
+  const idx = {};
+  for (const p of lastByProject) idx[p.project] = p;
+  for (const g of projectGroups) {
+    // Totals row
+    const t = lastByGroup.find(x => x.id === g.id);
+    if (t) {
+      rows.push([g.name, '(total)', t.sessions, t.turns, t.input, t.output, t.cache_read, t.cache_creation, t.cost.toFixed(4)]);
+    }
+    // Per-project rows
+    for (const name of g.projects) {
+      const p = idx[name];
+      if (p) {
+        rows.push([g.name, name, p.sessions, p.turns, p.input, p.output, p.cache_read, p.cache_creation, p.cost.toFixed(4)]);
+      } else {
+        rows.push([g.name, name, 0, 0, 0, 0, 0, 0, '0.0000']);
+      }
+    }
+  }
+  downloadCSV('groups', header, rows);
 }
 
 function renderProjectCostTable(byProject) {
