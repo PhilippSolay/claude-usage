@@ -273,6 +273,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .modal-btn.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
   .modal-btn.primary:hover { filter: brightness(1.1); }
   .modal-error { color: var(--red, #d97171); font-size: 12px; margin-top: 8px; min-height: 16px; }
+  .modal-body input[type=date], .modal-body input[type=number] { width: 100%; background: var(--raised); border: 1px solid var(--border); color: var(--text); padding: 8px 10px; border-radius: 6px; font-size: 13px; box-sizing: border-box; }
+  .modal-body input[type=date]:focus, .modal-body input[type=number]:focus { outline: none; border-color: var(--accent); }
+  .invoice-list { margin-top: 4px; display: flex; flex-direction: column; gap: 4px; max-height: 240px; overflow-y: auto; }
+  .invoice-row { display: grid; grid-template-columns: 120px 1fr auto; align-items: center; gap: 12px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px; }
+  .invoice-row .inv-amount { font-family: monospace; color: var(--green); }
+  .invoice-row .inv-delete { background: transparent; border: none; color: var(--muted); cursor: pointer; font-size: 14px; padding: 2px 6px; }
+  .invoice-row .inv-delete:hover { color: var(--red, #d97171); }
+  .real-cost { color: var(--blue); font-family: monospace; }
 
   footer { border-top: 1px solid var(--border); padding: 20px 24px; margin-top: 8px; }
   .footer-content { max-width: 1400px; margin: 0 auto; }
@@ -379,6 +387,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   </div>
   <div class="table-card">
     <div class="section-header">
+      <div class="section-title">Anthropic Invoices</div>
+      <button class="export-btn" onclick="openInvoiceEditor()" title="Add an invoice from claude.com">+ Add Invoice</button>
+    </div>
+    <div id="invoice-empty" class="group-empty">No invoices yet. Add them to compute Real Cost (estimate &times; actual/estimate ratio per month).</div>
+    <div id="invoice-list" class="invoice-list"></div>
+  </div>
+  <div class="table-card">
+    <div class="section-header">
       <div class="section-title">Cost by Group</div>
       <div style="display:flex; gap:6px;">
         <button class="export-btn" onclick="openGroupEditor(null)" title="Create a new group">+ New Group</button>
@@ -395,6 +411,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <th>Input</th>
         <th>Output</th>
         <th>Est. Cost</th>
+        <th>Real Cost</th>
         <th></th>
       </tr></thead>
       <tbody id="group-cost-body"></tbody>
@@ -410,6 +427,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <th class="sortable" onclick="setProjectSort('input')">Input <span class="sort-icon" id="psort-input"></span></th>
         <th class="sortable" onclick="setProjectSort('output')">Output <span class="sort-icon" id="psort-output"></span></th>
         <th class="sortable" onclick="setProjectSort('cost')">Est. Cost <span class="sort-icon" id="psort-cost"></span></th>
+        <th class="sortable" onclick="setProjectSort('real_cost')">Real Cost <span class="sort-icon" id="psort-real_cost"></span></th>
       </tr></thead>
       <tbody id="project-cost-body"></tbody>
     </table>
@@ -445,6 +463,26 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </p>
   </div>
 </footer>
+
+<div id="invoice-modal" class="modal-backdrop" onclick="if(event.target===this)closeInvoiceEditor()">
+  <div class="modal" role="dialog" aria-labelledby="invoice-modal-title">
+    <div class="modal-header">
+      <h3 id="invoice-modal-title">Add Invoice</h3>
+      <button class="modal-close" onclick="closeInvoiceEditor()" aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <label class="field-label" for="invoice-date-input">Invoice date</label>
+      <input id="invoice-date-input" type="date" />
+      <label class="field-label" style="margin-top:14px;" for="invoice-amount-input">Amount (USD)</label>
+      <input id="invoice-amount-input" type="number" min="0" step="0.01" placeholder="200.00" />
+      <div id="invoice-modal-error" class="modal-error"></div>
+    </div>
+    <div class="modal-footer">
+      <button class="modal-btn" onclick="closeInvoiceEditor()">Cancel</button>
+      <button class="modal-btn primary" onclick="saveInvoiceFromEditor()">Save</button>
+    </div>
+  </div>
+</div>
 
 <div id="group-modal" class="modal-backdrop" onclick="if(event.target===this)closeGroupEditor()">
   <div class="modal" role="dialog" aria-labelledby="group-modal-title">
@@ -527,6 +565,55 @@ function allKnownProjects() {
   for (const s of rawData.sessions_all) set.add(s.project);
   return Array.from(set).sort((a, b) => a.localeCompare(b));
 }
+// ── Invoices (localStorage-backed) ────────────────────────────────────────
+const INVOICES_LS_KEY = 'cu_invoices_v1';
+let invoices = loadInvoices();
+let invoiceMonthRatio = {};
+
+function loadInvoices() {
+  try {
+    const raw = localStorage.getItem(INVOICES_LS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(i => i && typeof i.date === 'string' && typeof i.amount === 'number');
+  } catch (e) { return []; }
+}
+function saveInvoices() {
+  try { localStorage.setItem(INVOICES_LS_KEY, JSON.stringify(invoices)); } catch (e) {}
+}
+function genInvoiceId() {
+  return 'i_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+}
+function computeInvoiceMonthRatio() {
+  const actual = {};
+  for (const inv of invoices) {
+    const ym = (inv.date || '').slice(0, 7);
+    if (!ym) continue;
+    actual[ym] = (actual[ym] || 0) + inv.amount;
+  }
+  const estimated = {};
+  if (rawData && rawData.sessions_all) {
+    for (const s of rawData.sessions_all) {
+      const ym = (s.last_date || '').slice(0, 7);
+      if (!ym) continue;
+      estimated[ym] = (estimated[ym] || 0) + calcCost(s.model, s.input, s.output, s.cache_read, s.cache_creation);
+    }
+  }
+  const r = {};
+  for (const ym of Object.keys(actual)) {
+    r[ym] = estimated[ym] > 0 ? actual[ym] / estimated[ym] : null;
+  }
+  return r;
+}
+function sessionRealCost(s) {
+  const ym = (s.last_date || '').slice(0, 7);
+  const r = invoiceMonthRatio[ym];
+  if (r == null) return null;
+  const est = calcCost(s.model, s.input, s.output, s.cache_read, s.cache_creation);
+  return est * r;
+}
+
 function aggregateGroups(byProject) {
   const idx = {};
   for (const p of byProject) idx[p.project] = p;
@@ -535,6 +622,7 @@ function aggregateGroups(byProject) {
       id: g.id, name: g.name, projects: g.projects.slice(),
       input: 0, output: 0, cache_read: 0, cache_creation: 0,
       turns: 0, sessions: 0, cost: 0, project_count: 0,
+      real_cost: null, _has_real: false,
     };
     for (const name of g.projects) {
       const p = idx[name]; if (!p) continue;
@@ -546,6 +634,10 @@ function aggregateGroups(byProject) {
       totals.sessions       += p.sessions;
       totals.cost           += p.cost;
       totals.project_count++;
+      if (p._has_real) {
+        totals.real_cost = (totals.real_cost || 0) + (p.real_cost || 0);
+        totals._has_real = true;
+      }
     }
     return totals;
   }).sort((a, b) => b.cost - a.cost);
@@ -963,10 +1055,13 @@ function applyFilter() {
 
   const byModel = Object.values(modelMap).sort((a, b) => (b.input + b.output) - (a.input + a.output));
 
+  // Recompute month ratios from current invoices + raw sessions
+  invoiceMonthRatio = computeInvoiceMonthRatio();
+
   // By project: aggregate from filtered sessions
   const projMap = {};
   for (const s of filteredSessions) {
-    if (!projMap[s.project]) projMap[s.project] = { project: s.project, input: 0, output: 0, cache_read: 0, cache_creation: 0, turns: 0, sessions: 0, cost: 0 };
+    if (!projMap[s.project]) projMap[s.project] = { project: s.project, input: 0, output: 0, cache_read: 0, cache_creation: 0, turns: 0, sessions: 0, cost: 0, real_cost: null, _has_real: false };
     const p = projMap[s.project];
     p.input          += s.input;
     p.output         += s.output;
@@ -975,6 +1070,11 @@ function applyFilter() {
     p.turns          += s.turns;
     p.sessions++;
     p.cost += calcCost(s.model, s.input, s.output, s.cache_read, s.cache_creation);
+    const rc = sessionRealCost(s);
+    if (rc != null) {
+      p.real_cost = (p.real_cost || 0) + rc;
+      p._has_real = true;
+    }
   }
   const byProject = Object.values(projMap).sort((a, b) => (b.input + b.output) - (a.input + a.output));
 
@@ -1411,6 +1511,9 @@ function renderGroupCostTable(byGroup) {
     const projList = g.projects.length
       ? g.projects.map(esc).join(', ')
       : '<span class="muted">no projects</span>';
+    const real = g._has_real
+      ? `<span class="real-cost">${fmtCost(g.real_cost)}</span>`
+      : `<span class="cost-na">n/a</span>`;
     return `<tr>
       <td><strong>${esc(g.name)}</strong></td>
       <td class="group-projects-cell" title="${esc(g.projects.join(', '))}">${projList}</td>
@@ -1419,12 +1522,65 @@ function renderGroupCostTable(byGroup) {
       <td class="num">${fmt(g.input)}</td>
       <td class="num">${fmt(g.output)}</td>
       <td class="cost">${fmtCost(g.cost)}</td>
+      <td>${real}</td>
       <td><div class="group-actions">
         <button class="export-btn" onclick="openGroupEditor('${g.id}')">Edit</button>
         <button class="export-btn" onclick="deleteGroup('${g.id}')">Delete</button>
       </div></td>
     </tr>`;
   }).join('');
+}
+
+// ── Invoices: render + editor ─────────────────────────────────────────────
+function renderInvoiceList() {
+  const list = document.getElementById('invoice-list');
+  const empty = document.getElementById('invoice-empty');
+  if (!invoices.length) {
+    empty.style.display = '';
+    list.innerHTML = '';
+    return;
+  }
+  empty.style.display = 'none';
+  const sorted = invoices.slice().sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+  list.innerHTML = sorted.map(inv => `<div class="invoice-row">
+    <span class="num">${esc(inv.date)}</span>
+    <span class="inv-amount">$${inv.amount.toFixed(2)}</span>
+    <button class="inv-delete" onclick="deleteInvoice('${inv.id}')" title="Delete">&times;</button>
+  </div>`).join('');
+}
+
+function openInvoiceEditor() {
+  document.getElementById('invoice-modal-title').textContent = 'Add Invoice';
+  document.getElementById('invoice-date-input').value = '';
+  document.getElementById('invoice-amount-input').value = '';
+  document.getElementById('invoice-modal-error').textContent = '';
+  document.getElementById('invoice-modal').classList.add('open');
+  setTimeout(() => document.getElementById('invoice-date-input').focus(), 0);
+}
+function closeInvoiceEditor() {
+  document.getElementById('invoice-modal').classList.remove('open');
+}
+function saveInvoiceFromEditor() {
+  const date = document.getElementById('invoice-date-input').value.trim();
+  const amountStr = document.getElementById('invoice-amount-input').value.trim();
+  const errEl = document.getElementById('invoice-modal-error');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) { errEl.textContent = 'Please pick a valid date.'; return; }
+  const amount = parseFloat(amountStr);
+  if (!isFinite(amount) || amount <= 0) { errEl.textContent = 'Amount must be a positive number.'; return; }
+  invoices.push({ id: genInvoiceId(), date, amount });
+  saveInvoices();
+  closeInvoiceEditor();
+  renderInvoiceList();
+  applyFilter();
+}
+function deleteInvoice(id) {
+  const inv = invoices.find(x => x.id === id);
+  if (!inv) return;
+  if (!confirm('Delete invoice ' + inv.date + ' ($' + inv.amount.toFixed(2) + ')?')) return;
+  invoices = invoices.filter(x => x.id !== id);
+  saveInvoices();
+  renderInvoiceList();
+  applyFilter();
 }
 
 function openGroupEditor(groupId) {
@@ -1495,23 +1651,22 @@ function deleteGroup(id) {
 }
 
 function exportGroupsCSV() {
-  const header = ['Group', 'Project', 'Sessions', 'Turns', 'Input', 'Output', 'Cache Read', 'Cache Creation', 'Est. Cost'];
+  const header = ['Group', 'Project', 'Sessions', 'Turns', 'Input', 'Output', 'Cache Read', 'Cache Creation', 'Est. Cost', 'Real Cost'];
   const rows = [];
   const idx = {};
   for (const p of lastByProject) idx[p.project] = p;
+  const real = (x) => x._has_real ? x.real_cost.toFixed(4) : '';
   for (const g of projectGroups) {
-    // Totals row
     const t = lastByGroup.find(x => x.id === g.id);
     if (t) {
-      rows.push([g.name, '(total)', t.sessions, t.turns, t.input, t.output, t.cache_read, t.cache_creation, t.cost.toFixed(4)]);
+      rows.push([g.name, '(total)', t.sessions, t.turns, t.input, t.output, t.cache_read, t.cache_creation, t.cost.toFixed(4), real(t)]);
     }
-    // Per-project rows
     for (const name of g.projects) {
       const p = idx[name];
       if (p) {
-        rows.push([g.name, name, p.sessions, p.turns, p.input, p.output, p.cache_read, p.cache_creation, p.cost.toFixed(4)]);
+        rows.push([g.name, name, p.sessions, p.turns, p.input, p.output, p.cache_read, p.cache_creation, p.cost.toFixed(4), real(p)]);
       } else {
-        rows.push([g.name, name, 0, 0, 0, 0, 0, 0, '0.0000']);
+        rows.push([g.name, name, 0, 0, 0, 0, 0, 0, '0.0000', '']);
       }
     }
   }
@@ -1522,6 +1677,9 @@ function renderProjectCostTable(byProject) {
   const sorted = sortProjects(byProject);
   const shown = sorted.slice(0, projectLimit);
   document.getElementById('project-cost-body').innerHTML = shown.map(p => {
+    const real = p._has_real
+      ? `<span class="real-cost">${fmtCost(p.real_cost)}</span>`
+      : `<span class="cost-na">n/a</span>`;
     return `<tr>
       <td>${esc(p.project)}</td>
       <td class="num">${p.sessions}</td>
@@ -1529,6 +1687,7 @@ function renderProjectCostTable(byProject) {
       <td class="num">${fmt(p.input)}</td>
       <td class="num">${fmt(p.output)}</td>
       <td class="cost">${fmtCost(p.cost)}</td>
+      <td>${real}</td>
     </tr>`;
   }).join('');
   renderTableToggle('project-cost-foot', sorted.length, projectLimit, 'lessProjectRows', 'moreProjectRows', 'exportProjectsCSV');
@@ -1630,9 +1789,10 @@ function exportSessionsCSV() {
 }
 
 function exportProjectsCSV() {
-  const header = ['Project', 'Sessions', 'Turns', 'Input', 'Output', 'Cache Read', 'Cache Creation', 'Est. Cost'];
+  const header = ['Project', 'Sessions', 'Turns', 'Input', 'Output', 'Cache Read', 'Cache Creation', 'Est. Cost', 'Real Cost'];
   const rows = lastByProject.map(p => {
-    return [p.project, p.sessions, p.turns, p.input, p.output, p.cache_read, p.cache_creation, p.cost.toFixed(4)];
+    const real = p._has_real ? p.real_cost.toFixed(4) : '';
+    return [p.project, p.sessions, p.turns, p.input, p.output, p.cache_read, p.cache_creation, p.cost.toFixed(4), real];
   });
   downloadCSV('projects', header, rows);
 }
@@ -1693,6 +1853,7 @@ async function loadData() {
       updateModelSortIcons();
       updateProjectSortIcons();
       updateProjectBranchSortIcons();
+      renderInvoiceList();
     }
 
     applyFilter();
