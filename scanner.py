@@ -9,6 +9,8 @@ import sqlite3
 from pathlib import Path
 from datetime import datetime, timezone
 
+import accounts as accounts_mod
+
 PROJECTS_DIR = Path.home() / ".claude" / "projects"
 XCODE_PROJECTS_DIR = Path.home() / "Library" / "Developer" / "Xcode" / "CodingAssistant" / "ClaudeAgentConfig" / "projects"
 DB_PATH = Path.home() / ".claude" / "usage.db"
@@ -51,7 +53,8 @@ def init_db(conn):
             total_cache_read        INTEGER DEFAULT 0,
             total_cache_creation    INTEGER DEFAULT 0,
             model           TEXT,
-            turn_count      INTEGER DEFAULT 0
+            turn_count      INTEGER DEFAULT 0,
+            account         TEXT
         );
 
         CREATE TABLE IF NOT EXISTS turns (
@@ -65,7 +68,8 @@ def init_db(conn):
             cache_creation_tokens   INTEGER DEFAULT 0,
             tool_name               TEXT,
             cwd                     TEXT,
-            message_id              TEXT
+            message_id              TEXT,
+            account                 TEXT
         );
 
         CREATE TABLE IF NOT EXISTS processed_files (
@@ -83,6 +87,14 @@ def init_db(conn):
         conn.execute("SELECT message_id FROM turns LIMIT 1")
     except sqlite3.OperationalError:
         conn.execute("ALTER TABLE turns ADD COLUMN message_id TEXT")
+    # Add account column if upgrading from a pre-multi-account schema.
+    # Existing rows stay NULL until backfill_accounts fills them in.
+    for table in ("sessions", "turns"):
+        try:
+            conn.execute("SELECT account FROM %s LIMIT 1" % table)
+        except sqlite3.OperationalError:
+            conn.execute("ALTER TABLE %s ADD COLUMN account TEXT" % table)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_turns_account ON turns(account)")
     # Conditional unique index: only dedup non-null message IDs
     conn.execute("""
         CREATE UNIQUE INDEX IF NOT EXISTS idx_turns_message_id
@@ -258,14 +270,15 @@ def upsert_sessions(conn, sessions):
                 INSERT INTO sessions
                     (session_id, project_name, first_timestamp, last_timestamp,
                      git_branch, total_input_tokens, total_output_tokens,
-                     total_cache_read, total_cache_creation, model, turn_count)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     total_cache_read, total_cache_creation, model, turn_count,
+                     account)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 s["session_id"], s["project_name"], s["first_timestamp"],
                 s["last_timestamp"], s["git_branch"],
                 s["total_input_tokens"], s["total_output_tokens"],
                 s["total_cache_read"], s["total_cache_creation"],
-                s["model"], s["turn_count"]
+                s["model"], s["turn_count"], s.get("account")
             ))
         else:
             # Update: add new tokens on top of existing (since we only insert new turns)
@@ -288,13 +301,14 @@ def upsert_sessions(conn, sessions):
                     total_cache_read = total_cache_read + ?,
                     total_cache_creation = total_cache_creation + ?,
                     turn_count = turn_count + ?,
-                    model = ?
+                    model = ?,
+                    account = COALESCE(?, account)
                 WHERE session_id = ?
             """, (
                 s["last_timestamp"],
                 s["total_input_tokens"], s["total_output_tokens"],
                 s["total_cache_read"], s["total_cache_creation"],
-                s["turn_count"], model_to_set,
+                s["turn_count"], model_to_set, s.get("account"),
                 s["session_id"]
             ))
 
@@ -303,27 +317,98 @@ def insert_turns(conn, turns):
     conn.executemany("""
         INSERT OR IGNORE INTO turns
             (session_id, timestamp, model, input_tokens, output_tokens,
-             cache_read_tokens, cache_creation_tokens, tool_name, cwd, message_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             cache_read_tokens, cache_creation_tokens, tool_name, cwd, message_id,
+             account)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, [
         (t["session_id"], t["timestamp"], t["model"],
          t["input_tokens"], t["output_tokens"],
          t["cache_read_tokens"], t["cache_creation_tokens"],
-         t["tool_name"], t["cwd"], t.get("message_id", ""))
+         t["tool_name"], t["cwd"], t.get("message_id", ""), t.get("account"))
         for t in turns
     ])
 
 
-def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
+def backfill_accounts(conn, resolver):
+    """Fill in the account for rows that don't have one yet.
+
+    An incremental scan skips files whose mtime is unchanged, so rows written
+    before this feature existed would never be stamped. Resolving them is pure
+    session-ID lookup — no transcript re-parsing — so it's cheap to run every
+    scan. Sessions that stay unresolved are left NULL and retried next time.
+    """
+    rows = conn.execute(
+        "SELECT session_id, first_timestamp FROM sessions "
+        "WHERE account IS NULL OR account = ''"
+    ).fetchall()
+
+    updates = []
+    for row in rows:
+        account = resolver.for_session(row["session_id"], row["first_timestamp"])
+        if account:
+            updates.append((account, row["session_id"]))
+
+    if updates:
+        conn.executemany(
+            "UPDATE sessions SET account = ? WHERE session_id = ?", updates
+        )
+
+    # Propagate down to turns. This has to be driven off `turns`, not off the
+    # sessions we just resolved: a session already stamped by the insert path
+    # can still own older turn rows written before the column existed, and
+    # those would otherwise never be filled in.
+    conn.execute("""
+        UPDATE turns SET account = (
+            SELECT s.account FROM sessions s WHERE s.session_id = turns.session_id
+        )
+        WHERE (account IS NULL OR account = '')
+          AND EXISTS (
+              SELECT 1 FROM sessions s
+              WHERE s.session_id = turns.session_id
+                AND s.account IS NOT NULL AND s.account != ''
+          )
+    """)
+    conn.commit()
+    return len(updates)
+
+
+def _dedupe_dirs(dirs):
+    """Drop directories that resolve to the same real path.
+
+    Multi-account setups often symlink one account's `projects` at another's,
+    so two distinct paths can name one tree — scanning it twice double-counts.
+    """
+    seen = set()
+    unique = []
+    for d in dirs:
+        path = Path(d)
+        try:
+            real = path.resolve()
+        except OSError:
+            real = path
+        if real in seen:
+            continue
+        seen.add(real)
+        unique.append(path)
+    return unique
+
+
+def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True,
+         account_resolver=None):
     conn = get_db(db_path)
     init_db(conn)
+
+    local_accounts = accounts_mod.discover_accounts()
+    resolver = account_resolver or accounts_mod.AccountResolver(local_accounts)
 
     if projects_dirs:
         dirs_to_scan = [Path(d) for d in projects_dirs]
     elif projects_dir:
         dirs_to_scan = [Path(projects_dir)]
     else:
-        dirs_to_scan = DEFAULT_PROJECTS_DIRS
+        # Every account's transcript dir, plus the built-in defaults
+        dirs_to_scan = accounts_mod.discover_projects_dirs(local_accounts) + DEFAULT_PROJECTS_DIRS
+    dirs_to_scan = _dedupe_dirs(dirs_to_scan)
 
     jsonl_files = []
     for d in dirs_to_scan:
@@ -366,6 +451,7 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
 
             if turns or session_metas:
                 sessions = aggregate_sessions(session_metas, turns)
+                sessions, turns = accounts_mod.attribute(sessions, turns, resolver)
                 upsert_sessions(conn, sessions)
                 insert_turns(conn, turns)
                 for s in sessions:
@@ -477,6 +563,7 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
 
             if new_turns or new_session_metas:
                 sessions = aggregate_sessions(list(new_session_metas.values()), new_turns)
+                sessions, new_turns = accounts_mod.attribute(sessions, new_turns, resolver)
                 upsert_sessions(conn, sessions)
                 insert_turns(conn, new_turns)
                 for s in sessions:
@@ -505,6 +592,10 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
         """)
         conn.commit()
 
+    # Stamp any session still missing an account — including rows written by a
+    # scan that predates this feature. Pure ID lookup, so it's cheap to always run.
+    backfilled = backfill_accounts(conn, resolver)
+
     if verbose:
         print(f"\nScan complete:")
         print(f"  New files:     {new_files}")
@@ -512,10 +603,13 @@ def scan(projects_dir=None, projects_dirs=None, db_path=DB_PATH, verbose=True):
         print(f"  Skipped files: {skipped_files}")
         print(f"  Turns added:   {total_turns}")
         print(f"  Sessions seen: {len(total_sessions)}")
+        if backfilled:
+            print(f"  Accounts backfilled: {backfilled}")
 
     conn.close()
     return {"new": new_files, "updated": updated_files, "skipped": skipped_files,
-            "turns": total_turns, "sessions": len(total_sessions)}
+            "turns": total_turns, "sessions": len(total_sessions),
+            "backfilled": backfilled}
 
 
 if __name__ == "__main__":

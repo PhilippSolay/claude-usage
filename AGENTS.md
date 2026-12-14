@@ -6,9 +6,10 @@ Guidance for any coding agent (Codex, Claude Code, etc.) working on this reposit
 
 ## Project shape
 
-Three Python files, stdlib only, no `pip install` step. Python 3.8+.
+Four Python files, stdlib only, no `pip install` step. Python 3.8+.
 
 - [scanner.py](scanner.py) — parses Claude Code JSONL transcripts into a SQLite DB at `~/.claude/usage.db`.
+- [accounts.py](accounts.py) — discovers local Claude accounts and attributes sessions to them.
 - [cli.py](cli.py) — terminal commands (`scan` / `today` / `week` / `stats` / `dashboard`).
 - [dashboard.py](dashboard.py) — single-file `http.server` serving an embedded HTML/JS SPA on `localhost:8080`.
 
@@ -54,17 +55,36 @@ By default the scanner walks both `~/.claude/projects/` and the Xcode coding-ass
 - **`sessions`** — aggregated per session (denormalized totals + chosen primary model).
 - **`processed_files`** — incremental-scan tracking: `(path, mtime, lines)`. A file is skipped if its mtime matches; if it grew, only lines past the stored `lines` count are processed.
 
+Both `turns` and `sessions` carry a nullable `account` column, added by `init_db` via `ALTER TABLE` on upgrade. NULL means "couldn't attribute" — such rows appear only in the dashboard's combined view.
+
 A conditional unique index on `turns.message_id` (where non-empty) lets `INSERT OR IGNORE` cheaply dedupe replays across rescans.
+
+### Multi-account attribution
+
+Several Claude accounts can share one machine via `CLAUDE_CONFIG_DIR` (`~/.claude`, `~/.claude-account2`, …). Two things make this awkward:
+
+- **Transcripts carry no account identity.** A JSONL record knows only its `sessionId` — no email, no account UUID.
+- **Config dirs often symlink `projects` at each other**, so all accounts write into one transcript tree. You cannot split by directory. `_dedupe_dirs` in [scanner.py](scanner.py) resolves real paths so a symlinked tree isn't scanned (and counted) twice.
+
+What *is* per-account is each config dir's `session-env/<sessionId>/` marker. [accounts.py](accounts.py) resolves in three tiers: marker lookup → sole-account-existed-at-that-time → unresolved (NULL). A session marked by two accounts (resumed under the other one) goes to the **earliest** marker.
+
+Markers are an undocumented Claude Code internal and get pruned (see `.last-cleanup` in each config dir), so `scan()` snapshots whatever it resolves into the DB — once stored, attribution outlives the marker.
 
 ### Non-obvious invariants
 
-These three things will bite you if you don't know them:
+These four things will bite you if you don't know them:
 
 1. **Streaming dedupe by `message.id`.** Claude Code writes multiple JSONL records per API response — only the *last* one for a given `message.id` has the final usage tallies. `parse_jsonl_file` keeps the last record per `message_id` in a dict; earlier records are discarded. Don't sum across records of the same `message_id`.
 
 2. **Session totals are recomputed from `turns` at the end of `scan()`.** During an incremental scan `upsert_sessions` adds tokens additively, but `insert_turns` uses `INSERT OR IGNORE` against the `message_id` unique index — so if a turn is a duplicate, session totals would drift. The final `UPDATE sessions ... (SELECT SUM ... FROM turns)` block reconciles this. Preserve it if you refactor scan logic.
 
 3. **Session primary model priority is opus > sonnet > haiku** (`_model_priority` in [scanner.py](scanner.py)). This prevents a subagent's haiku turn from overwriting the session's opus model when an existing session is updated. Per-turn model is always honored in the `turns` table; only the session-level summary uses the priority.
+
+4. **`backfill_accounts` must drive the `turns` update off `turns`, not off the sessions it just resolved.** A session already stamped by the insert path can still own older turn rows written before the `account` column existed; those are invisible to a sessions-driven update and would stay NULL forever. The `UPDATE turns … WHERE account IS NULL AND EXISTS (…)` statement is the part that catches them.
+
+**The DB outlives the transcripts.** Claude Code prunes old JSONL files, so a from-scratch rebuild finds *less* history than an incremental DB has accumulated. Measured on one real machine: 1,249 of 2,502 source transcripts were already gone, and rebuilding dropped 26,744 turns that existed only in the DB.
+
+This is why `POST /api/rescan` is **incremental** and must stay that way — deleting the DB first would silently destroy unreconstructable history. The destructive path is a separate, explicitly confirmed endpoint (`POST /api/rebuild`) that backs the DB up first. If you touch `run_scan` in [dashboard.py](dashboard.py), keep that split intact.
 
 ### Cost calculation
 
@@ -78,9 +98,13 @@ Pricing is duplicated in two places that **must stay in sync**:
 
 ### Dashboard server
 
-`http.server.BaseHTTPRequestHandler`-based, two endpoints:
-- `GET /api/data` → JSON snapshot from `get_dashboard_data()`. Returns *all* history; client-side filters by date range and model.
-- `POST /api/rescan` → deletes the DB and runs a full rescan. Passes `db_path` and `projects_dirs` explicitly so tests that monkey-patch the module globals work — scan's default arg values are frozen at def time, so don't switch to bare defaults.
+`http.server.BaseHTTPRequestHandler`-based, four endpoints:
+- `GET /api/data` → JSON snapshot from `get_dashboard_data()`. Returns *all* history; client-side filters by date range, model, and account.
+- `GET /api/scan-status` → stored session/turn counts plus how many source transcripts have since been pruned. Feeds the rebuild confirmation prompt. Kept off `/api/data` because that runs on a 30s auto-refresh and this stats every processed file.
+- `POST /api/rescan` → **incremental** scan. Adds new activity, never removes existing rows. This is what the header button does.
+- `POST /api/rebuild` → destructive: backs the DB up to a timestamped `.bak` beside it, deletes it, rescans from scratch. Reports `turns_lost` / `backup` so the UI can say what went missing.
+
+Both POST paths go through `run_scan(db_path, rebuild=...)`, which passes `db_path` and `projects_dirs` explicitly so tests that monkey-patch the module globals work — scan's default arg values are frozen at def time, so don't switch to bare defaults. (`get_dashboard_data` has the same frozen-default caveat: patching `dashboard.DB_PATH` alone does *not* redirect it.)
 
 The entire UI lives in `HTML_TEMPLATE` as a raw string. Chart.js is loaded from CDN.
 

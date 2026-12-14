@@ -10,7 +10,9 @@ import urllib.request
 from pathlib import Path
 
 from scanner import get_db, init_db, upsert_sessions, insert_turns
-from dashboard import get_dashboard_data, DashboardHandler, HTML_TEMPLATE
+from dashboard import (
+    get_dashboard_data, DashboardHandler, HTML_TEMPLATE, run_scan, scan_status,
+)
 
 try:
     from http.server import HTTPServer
@@ -328,6 +330,40 @@ class TestDashboardHTTP(unittest.TestCase):
             self.assertIn("updated", data)
             self.assertIn("skipped", data)
 
+    def test_api_rescan_reports_it_did_not_rebuild(self):
+        url = f"http://127.0.0.1:{self.port}/api/rescan"
+        req = urllib.request.Request(url, method="POST")
+        with urllib.request.urlopen(req) as resp:
+            data = json.loads(resp.read())
+            self.assertFalse(data["rebuilt"])
+            self.assertIsNone(data["backup"])
+            self.assertEqual(data["turns_lost"], 0)
+
+    def test_api_scan_status_returns_counts(self):
+        url = f"http://127.0.0.1:{self.port}/api/scan-status"
+        with urllib.request.urlopen(url) as resp:
+            self.assertEqual(resp.status, 200)
+            data = json.loads(resp.read())
+            for key in ("sessions", "turns", "source_files", "missing_source_files"):
+                self.assertIn(key, data)
+
+    def test_api_rebuild_returns_json(self):
+        url = f"http://127.0.0.1:{self.port}/api/rebuild"
+        req = urllib.request.Request(url, method="POST")
+        with urllib.request.urlopen(req) as resp:
+            self.assertEqual(resp.status, 200)
+            data = json.loads(resp.read())
+            self.assertTrue(data["rebuilt"])
+
+    def test_post_to_unknown_path_is_404(self):
+        url = f"http://127.0.0.1:{self.port}/api/nope"
+        req = urllib.request.Request(url, method="POST")
+        try:
+            urllib.request.urlopen(req)
+            self.fail("Expected 404")
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 404)
+
     def test_404_for_unknown_path(self):
         url = f"http://127.0.0.1:{self.port}/nonexistent"
         try:
@@ -413,6 +449,197 @@ class TestPricingParity(unittest.TestCase):
                 CLI_PRICING[model]["output"], js_prices[model]["output"],
                 msg=f"{model} output price mismatch"
             )
+
+
+class TestRescanPreservesHistory(unittest.TestCase):
+    """Rescan is incremental; rebuild is destructive but backed up.
+
+    Claude Code prunes old JSONL transcripts, so the DB holds history whose
+    source files are gone. These tests model that: a row in the DB that no
+    scan can reconstruct.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.db_path = self.tmp / "usage.db"
+        self.projects = self.tmp / "projects"
+        self.projects.mkdir()
+
+        import scanner as _s
+        self._orig_dirs = _s.DEFAULT_PROJECTS_DIRS
+        _s.DEFAULT_PROJECTS_DIRS = [self.projects]
+
+        # A session whose transcript no longer exists on disk
+        conn = get_db(self.db_path)
+        init_db(conn)
+        conn.execute(
+            "INSERT INTO sessions (session_id, project_name, first_timestamp, "
+            "last_timestamp, model, turn_count) VALUES (?,?,?,?,?,?)",
+            ("pruned", "u/p", "2026-01-01T00:00:00Z", "2026-01-01T01:00:00Z",
+             "claude-opus-4-8", 1),
+        )
+        conn.execute(
+            "INSERT INTO turns (session_id, timestamp, model, input_tokens, "
+            "output_tokens, message_id) VALUES (?,?,?,?,?,?)",
+            ("pruned", "2026-01-01T00:30:00Z", "claude-opus-4-8", 10, 20, "gone-1"),
+        )
+        conn.execute(
+            "INSERT INTO processed_files (path, mtime, lines) VALUES (?,?,?)",
+            (str(self.projects / "deleted.jsonl"), 1.0, 5),
+        )
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        import scanner as _s
+        _s.DEFAULT_PROJECTS_DIRS = self._orig_dirs
+        self._tmp.cleanup()
+
+    def turn_count(self):
+        conn = sqlite3.connect(self.db_path)
+        try:
+            return conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0]
+        finally:
+            conn.close()
+
+    def test_rescan_keeps_history_with_no_source_file(self):
+        result = run_scan(db_path=self.db_path, rebuild=False)
+        self.assertEqual(self.turn_count(), 1)
+        self.assertEqual(result["turns_lost"], 0)
+        self.assertFalse(result["rebuilt"])
+        self.assertIsNone(result["backup"])
+
+    def test_rebuild_drops_unreconstructable_history(self):
+        result = run_scan(db_path=self.db_path, rebuild=True)
+        self.assertEqual(self.turn_count(), 0)
+        self.assertEqual(result["turns_lost"], 1)
+        self.assertTrue(result["rebuilt"])
+
+    def test_rebuild_backup_is_restorable(self):
+        result = run_scan(db_path=self.db_path, rebuild=True)
+        backup = Path(result["backup"])
+        self.assertTrue(backup.exists())
+        conn = sqlite3.connect(backup)
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 1)
+        finally:
+            conn.close()
+
+    def test_second_rebuild_does_not_clobber_first_backup(self):
+        first = Path(run_scan(db_path=self.db_path, rebuild=True)["backup"])
+        second = run_scan(db_path=self.db_path, rebuild=True)["backup"]
+        # The first backup still holds the pre-loss data
+        self.assertNotEqual(str(first), str(second))
+        conn = sqlite3.connect(first)
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 1)
+        finally:
+            conn.close()
+
+    def test_scan_status_counts_missing_sources(self):
+        status = scan_status(self.db_path)
+        self.assertEqual(status["turns"], 1)
+        self.assertEqual(status["sessions"], 1)
+        self.assertEqual(status["source_files"], 1)
+        self.assertEqual(status["missing_source_files"], 1)
+
+    def test_scan_status_on_missing_db_is_zeroed(self):
+        status = scan_status(self.tmp / "nope.db")
+        self.assertEqual(status["turns"], 0)
+        self.assertEqual(status["missing_source_files"], 0)
+
+    def test_rebuild_on_missing_db_takes_no_backup(self):
+        result = run_scan(db_path=self.tmp / "fresh.db", rebuild=True)
+        self.assertIsNone(result["backup"])
+        self.assertEqual(result["turns_lost"], 0)
+
+
+class TestAccountsInDashboardData(unittest.TestCase):
+    """The account dimension, including databases predating it."""
+
+    def setUp(self):
+        self.tmpfile = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        self.tmpfile.close()
+        self.db_path = Path(self.tmpfile.name)
+
+    def tearDown(self):
+        os.unlink(self.tmpfile.name)
+
+    def seed(self, accounts):
+        """One session + turn per account name given."""
+        conn = get_db(self.db_path)
+        init_db(conn)
+        for i, account in enumerate(accounts):
+            conn.execute(
+                "INSERT INTO sessions (session_id, project_name, first_timestamp, "
+                "last_timestamp, model, turn_count, account) VALUES (?,?,?,?,?,?,?)",
+                ("s%d" % i, "u/p", "2026-07-10T00:00:00Z", "2026-07-10T01:00:00Z",
+                 "claude-opus-4-8", 1, account),
+            )
+            conn.execute(
+                "INSERT INTO turns (session_id, timestamp, model, input_tokens, "
+                "output_tokens, message_id, account) VALUES (?,?,?,?,?,?,?)",
+                ("s%d" % i, "2026-07-10T00:30:00Z", "claude-opus-4-8", 10, 20,
+                 "m%d" % i, account),
+            )
+        conn.commit()
+        conn.close()
+
+    def test_lists_distinct_accounts_with_short_labels(self):
+        self.seed(["a@example.com", "b@example.com"])
+        data = get_dashboard_data(self.db_path)
+        self.assertEqual(
+            sorted(a["account"] for a in data["all_accounts"]),
+            ["a@example.com", "b@example.com"],
+        )
+        self.assertEqual(sorted(a["label"] for a in data["all_accounts"]), ["a", "b"])
+
+    def test_unattributed_rows_get_no_account_button(self):
+        self.seed(["a@example.com", None])
+        data = get_dashboard_data(self.db_path)
+        self.assertEqual([a["account"] for a in data["all_accounts"]], ["a@example.com"])
+        # ...but the row is still present, so the combined view keeps it
+        self.assertEqual(len(data["sessions_all"]), 2)
+        self.assertIn("", [s["account"] for s in data["sessions_all"]])
+
+    def test_account_present_on_every_record_type(self):
+        self.seed(["a@example.com"])
+        data = get_dashboard_data(self.db_path)
+        for key in ("daily_by_model", "hourly_by_model", "sessions_all"):
+            self.assertTrue(data[key], "%s should not be empty" % key)
+            self.assertEqual(data[key][0]["account"], "a@example.com")
+
+    def test_legacy_db_without_account_column_still_works(self):
+        # A user upgrading opens the dashboard before running a fresh scan
+        conn = sqlite3.connect(self.db_path)
+        conn.executescript("""
+            CREATE TABLE sessions (
+                session_id TEXT PRIMARY KEY, project_name TEXT,
+                first_timestamp TEXT, last_timestamp TEXT, git_branch TEXT,
+                total_input_tokens INTEGER DEFAULT 0, total_output_tokens INTEGER DEFAULT 0,
+                total_cache_read INTEGER DEFAULT 0, total_cache_creation INTEGER DEFAULT 0,
+                model TEXT, turn_count INTEGER DEFAULT 0);
+            CREATE TABLE turns (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, timestamp TEXT,
+                model TEXT, input_tokens INTEGER DEFAULT 0, output_tokens INTEGER DEFAULT 0,
+                cache_read_tokens INTEGER DEFAULT 0, cache_creation_tokens INTEGER DEFAULT 0,
+                tool_name TEXT, cwd TEXT, message_id TEXT);
+            INSERT INTO sessions (session_id, project_name, first_timestamp,
+                last_timestamp, model, turn_count)
+                VALUES ('s0','u/p','2026-07-10T00:00:00Z','2026-07-10T01:00:00Z','claude-opus-4-8',1);
+            INSERT INTO turns (session_id, timestamp, model, input_tokens, output_tokens, message_id)
+                VALUES ('s0','2026-07-10T00:30:00Z','claude-opus-4-8',10,20,'m0');
+        """)
+        conn.commit()
+        conn.close()
+
+        data = get_dashboard_data(self.db_path)
+
+        self.assertNotIn("error", data)
+        self.assertEqual(data["all_accounts"], [])
+        self.assertEqual(data["sessions_all"][0]["account"], "")
+        self.assertEqual(data["daily_by_model"][0]["account"], "")
 
 
 if __name__ == "__main__":

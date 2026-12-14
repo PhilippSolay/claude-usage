@@ -10,6 +10,7 @@ from pathlib import Path
 from scanner import (
     get_db, init_db, project_name_from_cwd, parse_jsonl_file,
     aggregate_sessions, upsert_sessions, insert_turns, scan,
+    backfill_accounts,
 )
 
 
@@ -673,6 +674,80 @@ class TestParseJsonlFileLineCount(unittest.TestCase):
             pass
         _, _, line_count = parse_jsonl_file(path)
         self.assertEqual(line_count, 0)
+
+
+class StubResolver:
+    """Resolves session ids from a fixed mapping."""
+
+    def __init__(self, mapping):
+        self.mapping = mapping
+
+    def for_session(self, session_id, first_timestamp=None):
+        return self.mapping.get(session_id)
+
+
+class TestBackfillAccounts(unittest.TestCase):
+    def setUp(self):
+        self.tmpfile = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        self.tmpfile.close()
+        self.db_path = Path(self.tmpfile.name)
+        self.conn = get_db(self.db_path)
+        init_db(self.conn)
+
+    def tearDown(self):
+        self.conn.close()
+        os.unlink(self.tmpfile.name)
+
+    def add_session(self, session_id, account=None):
+        self.conn.execute(
+            "INSERT INTO sessions (session_id, first_timestamp, account) VALUES (?, ?, ?)",
+            (session_id, "2026-07-10T00:00:00Z", account),
+        )
+
+    def add_turn(self, session_id, message_id, account=None):
+        self.conn.execute(
+            "INSERT INTO turns (session_id, timestamp, message_id, account) VALUES (?, ?, ?, ?)",
+            (session_id, "2026-07-10T00:00:00Z", message_id, account),
+        )
+
+    def account_of_turns(self, session_id):
+        return [r["account"] for r in self.conn.execute(
+            "SELECT account FROM turns WHERE session_id = ?", (session_id,))]
+
+    def test_fills_session_and_its_turns(self):
+        self.add_session("s1")
+        self.add_turn("s1", "m1")
+        backfill_accounts(self.conn, StubResolver({"s1": "a@example.com"}))
+        self.assertEqual(self.account_of_turns("s1"), ["a@example.com"])
+
+    def test_fills_orphaned_turns_of_already_stamped_session(self):
+        # The regression this guards: a session stamped by the insert path can
+        # still own turn rows written before the account column existed. Driving
+        # the turns update off the sessions table alone would miss them.
+        self.add_session("s1", account="a@example.com")
+        self.add_turn("s1", "m1", account=None)
+        backfill_accounts(self.conn, StubResolver({}))
+        self.assertEqual(self.account_of_turns("s1"), ["a@example.com"])
+
+    def test_leaves_unresolvable_sessions_null(self):
+        self.add_session("s1")
+        self.add_turn("s1", "m1")
+        backfill_accounts(self.conn, StubResolver({}))
+        self.assertEqual(self.account_of_turns("s1"), [None])
+
+    def test_does_not_overwrite_existing_account(self):
+        self.add_session("s1", account="a@example.com")
+        self.add_turn("s1", "m1", account="a@example.com")
+        backfill_accounts(self.conn, StubResolver({"s1": "b@example.com"}))
+        self.assertEqual(self.account_of_turns("s1"), ["a@example.com"])
+
+    def test_is_idempotent(self):
+        self.add_session("s1")
+        self.add_turn("s1", "m1")
+        resolver = StubResolver({"s1": "a@example.com"})
+        first = backfill_accounts(self.conn, resolver)
+        second = backfill_accounts(self.conn, resolver)
+        self.assertEqual((first, second), (1, 0))
 
 
 if __name__ == "__main__":

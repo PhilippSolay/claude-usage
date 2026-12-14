@@ -4,6 +4,7 @@ dashboard.py - Local web dashboard served on localhost:8080.
 
 import json
 import os
+import shutil
 import sqlite3
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse
@@ -13,12 +14,139 @@ from datetime import datetime
 DB_PATH = Path.home() / ".claude" / "usage.db"
 
 
+def _db_counts(db_path):
+    """(sessions, turns) currently stored. Zeros if there's no readable DB."""
+    if not Path(db_path).exists():
+        return (0, 0)
+    try:
+        conn = sqlite3.connect(db_path)
+        try:
+            sessions = conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
+            turns = conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0]
+            return (sessions, turns)
+        finally:
+            conn.close()
+    except sqlite3.DatabaseError:
+        return (0, 0)
+
+
+def _source_file_status(db_path):
+    """(total, missing) transcript files this DB was built from.
+
+    Claude Code prunes old JSONL transcripts, so the DB routinely holds history
+    whose source files are gone. `missing` is exactly the history a from-scratch
+    rebuild cannot reconstruct.
+    """
+    if not Path(db_path).exists():
+        return (0, 0)
+    try:
+        conn = sqlite3.connect(db_path)
+        try:
+            rows = conn.execute("SELECT path FROM processed_files").fetchall()
+        finally:
+            conn.close()
+    except sqlite3.DatabaseError:
+        return (0, 0)
+    missing = sum(1 for (path,) in rows if not os.path.exists(path))
+    return (len(rows), missing)
+
+
+def scan_status(db_path=None):
+    """What a rebuild would cost, for the confirmation prompt."""
+    db_path = Path(db_path) if db_path else DB_PATH
+    sessions, turns = _db_counts(db_path)
+    total_files, missing_files = _source_file_status(db_path)
+    return {
+        "sessions": sessions,
+        "turns": turns,
+        "source_files": total_files,
+        "missing_source_files": missing_files,
+    }
+
+
+def _backup_db(db_path):
+    """Copy the DB aside before a destructive rebuild. Returns the backup path.
+
+    Timestamped rather than a single `.bak`, so a second rebuild can't overwrite
+    a good backup with an already-truncated one.
+    """
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    base = db_path.name + "." + stamp
+    backup = db_path.with_name(base + ".bak")
+    # Two rebuilds inside the same second would otherwise collide, and the
+    # second would overwrite a good backup with an already-truncated DB
+    suffix = 2
+    while backup.exists():
+        backup = db_path.with_name("%s-%d.bak" % (base, suffix))
+        suffix += 1
+    shutil.copy2(str(db_path), str(backup))
+    return backup
+
+
+def run_scan(db_path=None, rebuild=False):
+    """Scan transcripts into the DB.
+
+    Incremental by default — existing rows are preserved and `scan()` fills in
+    anything new, which is what "my data looks stale" actually calls for.
+
+    `rebuild=True` is the destructive path: it backs the DB up, deletes it, and
+    reconstructs purely from the transcripts still on disk. Anything sourced
+    from a since-pruned file is lost, hence the backup.
+
+    DB_PATH / DEFAULT_PROJECTS_DIRS are passed explicitly because scan()'s
+    default arguments are frozen at def time and would ignore patched globals.
+    """
+    import scanner
+
+    db_path = Path(db_path) if db_path else DB_PATH
+    before_sessions, before_turns = _db_counts(db_path)
+
+    backup = None
+    if rebuild and db_path.exists():
+        backup = _backup_db(db_path)
+        db_path.unlink()
+
+    result = scanner.scan(
+        db_path=db_path,
+        projects_dirs=scanner.DEFAULT_PROJECTS_DIRS,
+        verbose=False,
+    )
+
+    after_sessions, after_turns = _db_counts(db_path)
+    return {
+        **result,
+        "rebuilt": bool(rebuild),
+        "backup": str(backup) if backup else None,
+        "turns_before": before_turns,
+        "turns_after": after_turns,
+        # Positive only after a rebuild that couldn't reconstruct pruned history
+        "turns_lost": max(0, before_turns - after_turns),
+        "sessions_lost": max(0, before_sessions - after_sessions),
+    }
+
+
+def _has_column(conn, table, column):
+    """True if `table` has `column`. Used to stay compatible with a DB written
+    before the account column existed — the dashboard is often opened against
+    an old database before the user has run a fresh scan."""
+    try:
+        rows = conn.execute("PRAGMA table_info(%s)" % table).fetchall()
+    except sqlite3.DatabaseError:
+        return False
+    return any(r["name"] == column for r in rows)
+
+
 def get_dashboard_data(db_path=DB_PATH):
     if not db_path.exists():
         return {"error": "Database not found. Run: python cli.py scan"}
 
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
+
+    # Pre-account databases have no such column; fall back to a constant so
+    # every row reads as unattributed and the switcher simply stays hidden.
+    turns_account = "COALESCE(account, '')" if _has_column(conn, "turns", "account") else "''"
+    sessions_account = "COALESCE(account, '')" if _has_column(conn, "sessions", "account") else "''"
 
     # ── All models (for filter UI) ────────────────────────────────────────────
     # GROUP BY uses the normalised expression too so NULL and '' don't end up
@@ -31,24 +159,42 @@ def get_dashboard_data(db_path=DB_PATH):
     """).fetchall()
     all_models = [r["model"] for r in model_rows]
 
+    # ── Accounts present in the data (for the account switcher) ───────────────
+    # `account` is NULL for sessions the scanner couldn't attribute; those are
+    # reachable only from the combined view, so they get no button of their own.
+    account_rows = conn.execute("""
+        SELECT %s as account, SUM(input_tokens + output_tokens) as tokens
+        FROM turns
+        GROUP BY %s
+        HAVING account != ''
+        ORDER BY tokens DESC
+    """ % (turns_account, turns_account)).fetchall()
+    all_accounts = [{
+        "account": r["account"],
+        # Emails make for wide buttons — show the local part, full value on hover
+        "label":   r["account"].split("@")[0] if "@" in r["account"] else r["account"],
+    } for r in account_rows]
+
     # ── Daily per-model, ALL history (client filters by range) ────────────────
     daily_rows = conn.execute("""
         SELECT
             substr(timestamp, 1, 10)   as day,
             COALESCE(NULLIF(model, ''), 'unknown') as model,
+            %s                         as account,
             SUM(input_tokens)          as input,
             SUM(output_tokens)         as output,
             SUM(cache_read_tokens)     as cache_read,
             SUM(cache_creation_tokens) as cache_creation,
             COUNT(*)                   as turns
         FROM turns
-        GROUP BY day, COALESCE(NULLIF(model, ''), 'unknown')
+        GROUP BY day, COALESCE(NULLIF(model, ''), 'unknown'), %s
         ORDER BY day, model
-    """).fetchall()
+    """ % (turns_account, turns_account)).fetchall()
 
     daily_by_model = [{
         "day":            r["day"],
         "model":          r["model"],
+        "account":        r["account"],
         "input":          r["input"] or 0,
         "output":         r["output"] or 0,
         "cache_read":     r["cache_read"] or 0,
@@ -63,20 +209,22 @@ def get_dashboard_data(db_path=DB_PATH):
             substr(timestamp, 1, 10)                  as day,
             CAST(substr(timestamp, 12, 2) AS INTEGER) as hour,
             COALESCE(NULLIF(model, ''), 'unknown')    as model,
+            %s                                        as account,
             SUM(output_tokens)                        as output,
             COUNT(*)                                  as turns
         FROM turns
         WHERE timestamp IS NOT NULL AND length(timestamp) >= 13
-        GROUP BY day, hour, COALESCE(NULLIF(model, ''), 'unknown')
+        GROUP BY day, hour, COALESCE(NULLIF(model, ''), 'unknown'), %s
         ORDER BY day, hour, model
-    """).fetchall()
+    """ % (turns_account, turns_account)).fetchall()
 
     hourly_by_model = [{
-        "day":    r["day"],
-        "hour":   r["hour"] if r["hour"] is not None else 0,
-        "model":  r["model"],
-        "output": r["output"] or 0,
-        "turns":  r["turns"] or 0,
+        "day":     r["day"],
+        "hour":    r["hour"] if r["hour"] is not None else 0,
+        "model":   r["model"],
+        "account": r["account"],
+        "output":  r["output"] or 0,
+        "turns":   r["turns"] or 0,
     } for r in hourly_rows]
 
     # ── All sessions (client filters by range and model) ──────────────────────
@@ -85,10 +233,10 @@ def get_dashboard_data(db_path=DB_PATH):
             session_id, project_name, first_timestamp, last_timestamp,
             total_input_tokens, total_output_tokens,
             total_cache_read, total_cache_creation, model, turn_count,
-            git_branch
+            git_branch, %s as account
         FROM sessions
         ORDER BY last_timestamp DESC
-    """).fetchall()
+    """ % sessions_account).fetchall()
 
     sessions_all = []
     for r in session_rows:
@@ -102,6 +250,7 @@ def get_dashboard_data(db_path=DB_PATH):
             "session_id":    r["session_id"][:8],
             "project":       r["project_name"] or "unknown",
             "branch":        r["git_branch"] or "",
+            "account":       r["account"] or "",
             "last":          (r["last_timestamp"] or "")[:16].replace("T", " "),
             "last_date":     (r["last_timestamp"] or "")[:10],
             "duration_min":  duration_min,
@@ -117,6 +266,7 @@ def get_dashboard_data(db_path=DB_PATH):
 
     return {
         "all_models":      all_models,
+        "all_accounts":    all_accounts,
         "daily_by_model":  daily_by_model,
         "hourly_by_model": hourly_by_model,
         "sessions_all":    sessions_all,
@@ -173,13 +323,21 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     mask: url("icon.svg") no-repeat center / contain;
   }
   header .meta { color: var(--muted); font-size: 12px; text-align: right; line-height: 1.5; margin-right: 20px; }
-  #rescan-btn { background: var(--card); border: 1px solid var(--border); color: var(--muted); padding: 4px 12px; border-radius: 6px; cursor: pointer; font-size: 12px; margin-top: 4px; }
+  #rescan-btn, #rebuild-btn { background: var(--card); border: 1px solid var(--border); color: var(--muted); padding: 4px 12px; border-radius: 6px; cursor: pointer; font-size: 12px; margin-top: 4px; }
   #rescan-btn:hover { color: var(--text); border-color: var(--accent); }
-  #rescan-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  #rescan-btn:disabled, #rebuild-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  /* Destructive: reads as secondary until hovered, then warns in red */
+  #rebuild-btn { opacity: 0.65; }
+  #rebuild-btn:hover { color: var(--red); border-color: var(--red); opacity: 1; }
+  .header-actions { display: flex; gap: 6px; align-items: flex-start; }
 
   #filter-bar { background: var(--card); border-bottom: 1px solid var(--border); padding: 10px 24px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .filter-label { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); white-space: nowrap; }
   .filter-sep { width: 1px; height: 22px; background: var(--border); flex-shrink: 0; }
+  /* display:contents so the account controls sit in #filter-bar's flex flow
+     directly; the [hidden] rule is more specific so it still wins. */
+  #account-filter { display: contents; }
+  #account-filter[hidden] { display: none; }
   #model-checkboxes { display: flex; flex-wrap: wrap; gap: 6px; }
   .model-cb-label { display: flex; align-items: center; gap: 5px; padding: 3px 10px; border-radius: 20px; border: 1px solid var(--border); cursor: pointer; font-size: 12px; color: var(--muted); transition: border-color 0.15s, color 0.15s, background 0.15s; user-select: none; }
   .model-cb-label:hover { border-color: var(--accent); color: var(--text); }
@@ -281,6 +439,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .invoice-row .inv-delete { background: transparent; border: none; color: var(--muted); cursor: pointer; font-size: 14px; padding: 2px 6px; }
   .invoice-row .inv-delete:hover { color: var(--red, #d97171); }
   .real-cost { color: var(--blue); font-family: monospace; }
+  .export-btn.active { color: var(--text); border-color: var(--accent); background: var(--raised); }
+  .wasted-cost { color: var(--muted); font-family: monospace; }
+  .wasted-cost.hit { color: var(--red, #d97171); }
 
   footer { border-top: 1px solid var(--border); padding: 20px 24px; margin-top: 8px; }
   .footer-content { max-width: 1400px; margin: 0 auto; }
@@ -299,17 +460,26 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <h1>Claude Code Usage</h1>
   </div>
   <div class="meta" id="meta">Loading...</div>
-  <button id="rescan-btn" onclick="triggerRescan()" title="Rebuild the database from scratch by re-scanning all JSONL files. Use if data looks stale or costs seem wrong.">&#x21bb; Rescan</button>
+  <div class="header-actions">
+    <button id="rescan-btn" onclick="triggerRescan()" title="Scan for new activity and add it to the database. Existing history is always kept.">&#x21bb; Rescan</button>
+    <button id="rebuild-btn" onclick="triggerRebuild()" title="Delete the database and rebuild it from the transcripts still on disk. Claude Code prunes old transcripts, so this can permanently drop history. A backup is taken first.">Rebuild&hellip;</button>
+  </div>
 </header>
 
 <div id="filter-bar">
+  <!-- Hidden unless the machine actually has more than one Claude account -->
+  <span id="account-filter" hidden>
+    <div class="filter-label">Account</div>
+    <div class="range-group" id="account-buttons"></div>
+    <div class="filter-sep"></div>
+  </span>
   <div class="filter-label">Models</div>
   <div id="model-checkboxes"></div>
   <button class="filter-btn" onclick="selectAllModels()">All</button>
   <button class="filter-btn" onclick="clearAllModels()">None</button>
   <div class="filter-sep"></div>
   <div class="filter-label">Range</div>
-  <div class="range-group">
+  <div class="range-group" id="range-buttons">
     <button class="range-btn" data-range="today" onclick="setRange('today')">Today</button>
     <button class="range-btn" data-range="week" onclick="setRange('week')">This Week</button>
     <button class="range-btn" data-range="month" onclick="setRange('month')">This Month</button>
@@ -388,10 +558,40 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <div class="table-card">
     <div class="section-header">
       <div class="section-title">Anthropic Invoices</div>
-      <button class="export-btn" onclick="openInvoiceEditor()" title="Add an invoice from claude.com">+ Add Invoice</button>
+      <div style="display:flex; gap:6px; align-items:center;">
+        <span id="plan-chip" class="export-btn" onclick="openPlanEditor(false)" title="Change plan" style="cursor:pointer;">Plan: not set</span>
+        <button class="export-btn" onclick="openInvoiceEditor()" title="Add an invoice from claude.com">+ Add Invoice</button>
+      </div>
     </div>
-    <div id="invoice-empty" class="group-empty">No invoices yet. Add them to compute Real Cost (estimate &times; actual/estimate ratio per month).</div>
+    <div id="invoice-empty" class="group-empty">No invoices or plan yet. Pick a plan or add invoices to compute Real Cost.</div>
     <div id="invoice-list" class="invoice-list"></div>
+  </div>
+  <div class="table-card">
+    <div class="section-header">
+      <div class="section-title">Budget vs Usage</div>
+      <div style="display:flex; gap:6px; align-items:center;">
+        <span style="font-size:11px; color:var(--muted);">Budget</span>
+        <input id="budget-weekly-input" type="number" min="0" step="100000" style="width:110px; background:var(--raised); border:1px solid var(--border); color:var(--text); padding:3px 8px; border-radius:5px; font-size:11px;" placeholder="weekly" oninput="setBudget('weekly', this.value)" />
+        <input id="budget-monthly-input" type="number" min="0" step="100000" style="width:110px; background:var(--raised); border:1px solid var(--border); color:var(--text); padding:3px 8px; border-radius:5px; font-size:11px;" placeholder="monthly" oninput="setBudget('monthly', this.value)" />
+        <button id="budget-tab-week"  class="export-btn" onclick="setBudgetView('week')">Week</button>
+        <button id="budget-tab-month" class="export-btn" onclick="setBudgetView('month')">Month</button>
+      </div>
+    </div>
+    <div id="budget-empty" class="group-empty">Pick a plan or enter a budget to see how many tokens go unused each period.</div>
+    <div style="font-size:11px; color:var(--muted); margin-bottom:10px;">
+      Plan defaults are <strong>rough guesses</strong> (Anthropic doesn't publish per-week token caps) &mdash; type your own number to override.
+      "Used" counts input + output + cache writes; cache <em>reads</em> are excluded (they dominate and don't reflect plan metering).
+    </div>
+    <table id="budget-table" style="display:none;">
+      <thead><tr>
+        <th id="budget-period-head">Week</th>
+        <th>Used</th>
+        <th>Budget</th>
+        <th>Wasted</th>
+        <th title="Wasted tokens valued at Opus output rate ($25/MTok)">Wasted @ Opus</th>
+      </tr></thead>
+      <tbody id="budget-body"></tbody>
+    </table>
   </div>
   <div class="table-card">
     <div class="section-header">
@@ -464,6 +664,26 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   </div>
 </footer>
 
+<div id="plan-modal" class="modal-backdrop" onclick="if(event.target===this)closePlanEditor()">
+  <div class="modal" role="dialog" aria-labelledby="plan-modal-title">
+    <div class="modal-header">
+      <h3 id="plan-modal-title">Your Claude plan</h3>
+      <button class="modal-close" onclick="closePlanEditor()" aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body">
+      <div style="color:var(--muted); font-size:13px; margin-bottom:12px;">
+        Pick your plan and every month with usage will get a baseline cost of that plan's monthly fee. Manual invoices, when added, always override the plan for that month.
+      </div>
+      <div style="display:flex; flex-direction:column; gap:6px;">
+        <button class="modal-btn" style="text-align:left;" onclick="setPlan('pro')">Pro &mdash; $20 / month</button>
+        <button class="modal-btn" style="text-align:left;" onclick="setPlan('max5')">Max 5&times; &mdash; $100 / month</button>
+        <button class="modal-btn" style="text-align:left;" onclick="setPlan('max20')">Max 20&times; &mdash; $200 / month</button>
+        <button class="modal-btn" style="text-align:left;" onclick="setPlan(null)">None &mdash; I'll add invoices manually</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div id="invoice-modal" class="modal-backdrop" onclick="if(event.target===this)closeInvoiceEditor()">
   <div class="modal" role="dialog" aria-labelledby="invoice-modal-title">
     <div class="modal-header">
@@ -516,6 +736,8 @@ function esc(s) {
 let rawData = null;
 let selectedModels = new Set();
 let selectedRange = '30d';
+// '' = combined (every account, including sessions the scanner couldn't attribute)
+let selectedAccount = '';
 let charts = {};
 let sessionSortCol = 'last';
 let modelSortCol = 'cost';
@@ -565,6 +787,185 @@ function allKnownProjects() {
   for (const s of rawData.sessions_all) set.add(s.project);
   return Array.from(set).sort((a, b) => a.localeCompare(b));
 }
+// ── Budget vs Usage (localStorage-backed) ────────────────────────────────
+const BUDGET_LS_KEY = 'cu_budget_v1';
+// ROUGH GUESSES — Anthropic does not publish per-week token caps for Claude
+// Code plans; limits are enforced as rolling usage windows, not token counts.
+// These are placeholders scaled 1x/5x/20x. Override with your own number.
+const DEFAULT_WEEKLY_BUDGET_TOKENS = {
+  pro:   10_000_000,
+  max5:  50_000_000,
+  max20: 200_000_000,
+};
+const OPUS_OUTPUT_RATE_PER_MTOK = 25.0;
+let budgetOverrides = loadBudget();
+let budgetView = 'week';
+const WEEKS_SHOWN = 8;
+const MONTHS_SHOWN = 6;
+function loadBudget() {
+  try {
+    const raw = localStorage.getItem(BUDGET_LS_KEY);
+    return raw ? JSON.parse(raw) : {};
+  } catch(e) { return {}; }
+}
+function saveBudget() {
+  try { localStorage.setItem(BUDGET_LS_KEY, JSON.stringify(budgetOverrides)); } catch(e) {}
+}
+function weeklyBudget() {
+  if (budgetOverrides.weekly && budgetOverrides.weekly > 0) return budgetOverrides.weekly;
+  if (currentPlan) return DEFAULT_WEEKLY_BUDGET_TOKENS[currentPlan] || 0;
+  return 0;
+}
+function monthlyBudget() {
+  if (budgetOverrides.monthly && budgetOverrides.monthly > 0) return budgetOverrides.monthly;
+  const w = weeklyBudget();
+  return w > 0 ? Math.round(w * 4.345) : 0;
+}
+function setBudget(kind, value) {
+  const n = parseFloat(value);
+  if (isFinite(n) && n > 0) budgetOverrides[kind] = Math.round(n);
+  else delete budgetOverrides[kind];
+  saveBudget();
+  renderBudgetTable();
+}
+function setBudgetView(v) {
+  budgetView = v;
+  document.getElementById('budget-tab-week').classList.toggle('active', v === 'week');
+  document.getElementById('budget-tab-month').classList.toggle('active', v === 'month');
+  document.getElementById('budget-period-head').textContent = v === 'week' ? 'Week' : 'Month';
+  renderBudgetTable();
+}
+function isoWeekKey(dateStr) {
+  const d = new Date(Date.UTC(+dateStr.slice(0,4), +dateStr.slice(5,7)-1, +dateStr.slice(8,10)));
+  const dayNum = (d.getUTCDay() + 6) % 7;
+  d.setUTCDate(d.getUTCDate() - dayNum + 3);
+  const firstThursday = new Date(Date.UTC(d.getUTCFullYear(), 0, 4));
+  const firstThursdayDayNum = (firstThursday.getUTCDay() + 6) % 7;
+  firstThursday.setUTCDate(firstThursday.getUTCDate() - firstThursdayDayNum + 3);
+  const week = 1 + Math.round((d - firstThursday) / (7 * 86400000));
+  return d.getUTCFullYear() + '-W' + String(week).padStart(2, '0');
+}
+function monthKey(dateStr) { return (dateStr || '').slice(0, 7); }
+function currentPeriodKeys() {
+  const today = new Date();
+  const ymd = today.getUTCFullYear() + '-' + String(today.getUTCMonth()+1).padStart(2,'0') + '-' + String(today.getUTCDate()).padStart(2,'0');
+  if (budgetView === 'week') {
+    const keys = [];
+    for (let i = WEEKS_SHOWN - 1; i >= 0; i--) {
+      const d = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - i*7));
+      const s = d.getUTCFullYear() + '-' + String(d.getUTCMonth()+1).padStart(2,'0') + '-' + String(d.getUTCDate()).padStart(2,'0');
+      const k = isoWeekKey(s);
+      if (!keys.includes(k)) keys.push(k);
+    }
+    return keys;
+  }
+  const keys = [];
+  for (let i = MONTHS_SHOWN - 1; i >= 0; i--) {
+    const d = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth() - i, 1));
+    keys.push(d.getUTCFullYear() + '-' + String(d.getUTCMonth()+1).padStart(2,'0'));
+  }
+  return keys;
+}
+function bucketUsage() {
+  // Exclude cache_read: in Claude Code it dominates (each turn re-reads the
+  // whole context from cache), which inflates "usage" far past anything a
+  // plan limit meaningfully meters. Count real work: input + output + cache write.
+  const m = {};
+  if (!rawData || !rawData.sessions_all) return m;
+  const keyFn = budgetView === 'week' ? isoWeekKey : monthKey;
+  for (const s of rawData.sessions_all) {
+    if (!s.last_date || !matchesAccount(s)) continue;
+    const k = keyFn(s.last_date);
+    m[k] = (m[k] || 0) + (s.input||0) + (s.output||0) + (s.cache_creation||0);
+  }
+  return m;
+}
+function renderBudgetTable() {
+  const budget = budgetView === 'week' ? weeklyBudget() : monthlyBudget();
+  const emptyEl = document.getElementById('budget-empty');
+  const tableEl = document.getElementById('budget-table');
+  if (!budget) {
+    emptyEl.style.display = '';
+    tableEl.style.display = 'none';
+    document.getElementById('budget-body').innerHTML = '';
+    return;
+  }
+  emptyEl.style.display = 'none';
+  tableEl.style.display = '';
+  const buckets = bucketUsage();
+  const keys = currentPeriodKeys();
+  document.getElementById('budget-body').innerHTML = keys.map(k => {
+    const used = buckets[k] || 0;
+    const wasted = Math.max(0, budget - used);
+    const overspent = used > budget;
+    const wastedCost = wasted * OPUS_OUTPUT_RATE_PER_MTOK / 1_000_000;
+    const label = budgetView === 'week' ? k : formatMonthLabel(k);
+    return `<tr>
+      <td>${esc(label)}</td>
+      <td class="num">${fmt(used)}</td>
+      <td class="num">${fmt(budget)}</td>
+      <td class="num">${overspent ? '<span class="wasted-cost hit">over by ' + fmt(used-budget) + '</span>' : fmt(wasted)}</td>
+      <td class="wasted-cost${overspent ? ' hit' : ''}">${overspent ? '&mdash;' : '$' + wastedCost.toFixed(2)}</td>
+    </tr>`;
+  }).join('');
+}
+function formatMonthLabel(ym) {
+  const [y, m] = ym.split('-');
+  const names = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+  return names[+m - 1] + ' ' + y;
+}
+function refreshBudgetInputs() {
+  const wIn = document.getElementById('budget-weekly-input');
+  const mIn = document.getElementById('budget-monthly-input');
+  if (!wIn || !mIn) return;
+  wIn.placeholder = weeklyBudget() > 0 ? String(weeklyBudget()) : 'weekly';
+  mIn.placeholder = monthlyBudget() > 0 ? String(monthlyBudget()) : 'monthly';
+  wIn.value = budgetOverrides.weekly || '';
+  mIn.value = budgetOverrides.monthly || '';
+}
+
+// ── Plan (localStorage-backed) ────────────────────────────────────────────
+const PLAN_LS_KEY = 'cu_plan_v1';
+const PLAN_INFO = {
+  pro:   { price: 20,  label: 'Pro ($20/mo)' },
+  max5:  { price: 100, label: 'Max 5× ($100/mo)' },
+  max20: { price: 200, label: 'Max 20× ($200/mo)' },
+};
+let currentPlan = loadPlan();
+function loadPlan() {
+  try {
+    const v = localStorage.getItem(PLAN_LS_KEY);
+    return (v && PLAN_INFO[v]) ? v : null;
+  } catch (e) { return null; }
+}
+function savePlan() {
+  try {
+    if (currentPlan) localStorage.setItem(PLAN_LS_KEY, currentPlan);
+    else localStorage.removeItem(PLAN_LS_KEY);
+  } catch (e) {}
+}
+function openPlanEditor(_initial) {
+  document.getElementById('plan-modal').classList.add('open');
+}
+function closePlanEditor() {
+  document.getElementById('plan-modal').classList.remove('open');
+}
+function setPlan(plan) {
+  currentPlan = (plan && PLAN_INFO[plan]) ? plan : null;
+  savePlan();
+  closePlanEditor();
+  renderPlanChip();
+  renderInvoiceList();
+  refreshBudgetInputs();
+  renderBudgetTable();
+  applyFilter();
+}
+function renderPlanChip() {
+  const el = document.getElementById('plan-chip');
+  if (!el) return;
+  el.textContent = currentPlan ? 'Plan: ' + PLAN_INFO[currentPlan].label : 'Plan: not set';
+}
+
 // ── Invoices (localStorage-backed) ────────────────────────────────────────
 const INVOICES_LS_KEY = 'cu_invoices_v1';
 let invoices = loadInvoices();
@@ -585,21 +986,37 @@ function saveInvoices() {
 function genInvoiceId() {
   return 'i_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
 }
+// An invoice belongs to the account that was selected when it was entered.
+// Legacy invoices (saved before accounts existed) carry '' and so count only
+// toward Combined — the same bucket their amounts were originally entered for.
+function invoicesInScope() {
+  if (selectedAccount === '') return invoices;
+  return invoices.filter(inv => (inv.account || '') === selectedAccount);
+}
+
 function computeInvoiceMonthRatio() {
-  const actual = {};
-  for (const inv of invoices) {
+  const manualActual = {};
+  for (const inv of invoicesInScope()) {
     const ym = (inv.date || '').slice(0, 7);
     if (!ym) continue;
-    actual[ym] = (actual[ym] || 0) + inv.amount;
+    manualActual[ym] = (manualActual[ym] || 0) + inv.amount;
   }
   const estimated = {};
+  const monthsWithUsage = new Set();
   if (rawData && rawData.sessions_all) {
     for (const s of rawData.sessions_all) {
       const ym = (s.last_date || '').slice(0, 7);
-      if (!ym) continue;
+      if (!ym || !matchesAccount(s)) continue;
+      monthsWithUsage.add(ym);
       estimated[ym] = (estimated[ym] || 0) + calcCost(s.model, s.input, s.output, s.cache_read, s.cache_creation);
     }
   }
+  const actual = {};
+  const planPrice = currentPlan ? PLAN_INFO[currentPlan].price : 0;
+  if (planPrice > 0) {
+    for (const ym of monthsWithUsage) actual[ym] = planPrice;
+  }
+  for (const ym of Object.keys(manualActual)) actual[ym] = manualActual[ym];
   const r = {};
   for (const ym of Object.keys(actual)) {
     r[ym] = estimated[ym] > 0 ? actual[ym] / estimated[ym] : null;
@@ -876,9 +1293,64 @@ function readURLRange() {
   return VALID_RANGES.includes(p) ? p : '30d';
 }
 
+// ── Account switcher ───────────────────────────────────────────────────────
+// Only rendered when the machine has more than one Claude account. Sessions the
+// scanner couldn't attribute have account '' and appear in Combined only.
+function readURLAccount(allAccounts) {
+  const p = new URLSearchParams(window.location.search).get('account');
+  return allAccounts.some(a => a.account === p) ? p : '';
+}
+
+function buildAccountUI(allAccounts) {
+  const wrap = document.getElementById('account-filter');
+  const host = document.getElementById('account-buttons');
+  if (!wrap || !host) return;
+
+  // A single-account machine gets no switcher at all
+  if (allAccounts.length < 2) {
+    wrap.hidden = true;
+    selectedAccount = '';
+    return;
+  }
+
+  // Built with listeners rather than inline onclick — account names come from
+  // the DB and would otherwise need escaping for both HTML and JS string context
+  const entries = allAccounts.map(a => ({ value: a.account, label: a.label, title: a.account }));
+  entries.push({ value: '', label: 'Combined', title: 'All accounts combined' });
+
+  host.innerHTML = '';
+  entries.forEach(e => {
+    const btn = document.createElement('button');
+    btn.className = 'range-btn';
+    btn.dataset.account = e.value;
+    btn.title = e.title;
+    btn.textContent = e.label;
+    btn.classList.toggle('active', e.value === selectedAccount);
+    btn.addEventListener('click', () => setAccount(e.value));
+    host.appendChild(btn);
+  });
+  wrap.hidden = false;
+}
+
+function setAccount(account) {
+  selectedAccount = account;
+  document.querySelectorAll('#account-buttons .range-btn').forEach(btn =>
+    btn.classList.toggle('active', btn.dataset.account === account)
+  );
+  updateURL();
+  applyFilter();
+  renderBudgetTable();
+}
+
+// Combined shows everything; otherwise the row must match the chosen account
+function matchesAccount(row) {
+  return selectedAccount === '' || row.account === selectedAccount;
+}
+
 function setRange(range) {
   selectedRange = range;
-  document.querySelectorAll('.range-btn').forEach(btn =>
+  // Scoped to #range-buttons: the account switcher reuses .range-btn styling
+  document.querySelectorAll('#range-buttons .range-btn').forEach(btn =>
     btn.classList.toggle('active', btn.dataset.range === range)
   );
   updateURL();
@@ -966,6 +1438,7 @@ function updateURL() {
   const allModels = Array.from(document.querySelectorAll('#model-checkboxes input')).map(cb => cb.value);
   const params = new URLSearchParams();
   if (selectedRange !== '30d') params.set('range', selectedRange);
+  if (selectedAccount) params.set('account', selectedAccount);
   if (!isDefaultModelSelection(allModels)) params.set('models', Array.from(selectedModels).join(','));
   const search = params.toString() ? '?' + params.toString() : '';
   history.replaceState(null, '', window.location.pathname + search);
@@ -1014,9 +1487,10 @@ function applyFilter() {
 
   const { start, end } = getRangeBounds(selectedRange);
 
-  // Filter daily rows by model + date range
+  // Filter daily rows by model + account + date range
   const filteredDaily = rawData.daily_by_model.filter(r =>
-    selectedModels.has(r.model) && (!start || r.day >= start) && (!end || r.day <= end)
+    selectedModels.has(r.model) && matchesAccount(r) &&
+    (!start || r.day >= start) && (!end || r.day <= end)
   );
 
   // Daily chart: aggregate by day
@@ -1043,9 +1517,10 @@ function applyFilter() {
     m.turns          += r.turns;
   }
 
-  // Filter sessions by model + date range
+  // Filter sessions by model + account + date range
   const filteredSessions = rawData.sessions_all.filter(s =>
-    selectedModels.has(s.model) && (!start || s.last_date >= start) && (!end || s.last_date <= end)
+    selectedModels.has(s.model) && matchesAccount(s) &&
+    (!start || s.last_date >= start) && (!end || s.last_date <= end)
   );
 
   // Add session counts into modelMap
@@ -1105,9 +1580,10 @@ function applyFilter() {
     cost:           byModel.reduce((s, m) => s + calcCost(m.model, m.input, m.output, m.cache_read, m.cache_creation), 0),
   };
 
-  // Hourly aggregation (filtered by model + range, then bucketed by UTC hour)
+  // Hourly aggregation (filtered by model + account + range, then bucketed by UTC hour)
   const hourlySrc = (rawData.hourly_by_model || []).filter(r =>
-    selectedModels.has(r.model) && (!start || r.day >= start) && (!end || r.day <= end)
+    selectedModels.has(r.model) && matchesAccount(r) &&
+    (!start || r.day >= start) && (!end || r.day <= end)
   );
   const hourlyAgg = aggregateHourly(hourlySrc, hourlyTZ);
 
@@ -1535,13 +2011,19 @@ function renderGroupCostTable(byGroup) {
 function renderInvoiceList() {
   const list = document.getElementById('invoice-list');
   const empty = document.getElementById('invoice-empty');
-  if (!invoices.length) {
-    empty.style.display = '';
+  // Show only the invoices that feed the current view's Real Cost
+  const scoped = invoicesInScope();
+  if (!scoped.length) {
+    if (currentPlan) {
+      empty.style.display = 'none';
+    } else {
+      empty.style.display = '';
+    }
     list.innerHTML = '';
     return;
   }
   empty.style.display = 'none';
-  const sorted = invoices.slice().sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+  const sorted = scoped.slice().sort((a, b) => (b.date || '').localeCompare(a.date || ''));
   list.innerHTML = sorted.map(inv => `<div class="invoice-row">
     <span class="num">${esc(inv.date)}</span>
     <span class="inv-amount">$${inv.amount.toFixed(2)}</span>
@@ -1567,7 +2049,8 @@ function saveInvoiceFromEditor() {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) { errEl.textContent = 'Please pick a valid date.'; return; }
   const amount = parseFloat(amountStr);
   if (!isFinite(amount) || amount <= 0) { errEl.textContent = 'Amount must be a positive number.'; return; }
-  invoices.push({ id: genInvoiceId(), date, amount });
+  // Tag with the account being viewed, so each account's bills stay its own
+  invoices.push({ id: genInvoiceId(), date, amount, account: selectedAccount });
   saveInvoices();
   closeInvoiceEditor();
   renderInvoiceList();
@@ -1806,6 +2289,7 @@ function exportProjectBranchCSV() {
 }
 
 // ── Rescan ────────────────────────────────────────────────────────────────
+// Incremental: picks up new activity, never removes existing history.
 async function triggerRescan() {
   const btn = document.getElementById('rescan-btn');
   btn.disabled = true;
@@ -1813,6 +2297,7 @@ async function triggerRescan() {
   try {
     const resp = await fetch('/api/rescan', { method: 'POST' });
     const d = await resp.json();
+    if (d.error) throw new Error(d.error);
     btn.textContent = '\u21bb Rescan (' + d.new + ' new, ' + d.updated + ' updated)';
     await loadData();
   } catch(e) {
@@ -1820,6 +2305,57 @@ async function triggerRescan() {
     console.error(e);
   }
   setTimeout(() => { btn.textContent = '\u21bb Rescan'; btn.disabled = false; }, 3000);
+}
+
+// Destructive: only the transcripts still on disk can be reconstructed, so
+// spell out what's at risk before touching anything.
+async function triggerRebuild() {
+  const btn = document.getElementById('rebuild-btn');
+  let status;
+  try {
+    const resp = await fetch('/api/scan-status');
+    status = await resp.json();
+  } catch(e) {
+    console.error(e);
+    alert('Could not read the database status, so the rebuild was cancelled.');
+    return;
+  }
+
+  // Exact counts, not fmt()'s abbreviations \u2014 "26,746" lands where "26.7K" doesn't
+  const n = v => (v || 0).toLocaleString();
+  const missing = status.missing_source_files || 0;
+  let warning = 'Rebuild the database from scratch?\n\n' +
+    'Currently stored: ' + n(status.turns) + ' turns across ' + n(status.sessions) + ' sessions.\n';
+  if (missing > 0) {
+    warning += '\n\u26a0 ' + n(missing) + ' of ' + n(status.source_files) +
+      ' source transcripts no longer exist on disk. Claude Code has pruned them, ' +
+      'so any history that came only from those files CANNOT be rebuilt and will be lost.\n';
+  } else {
+    warning += '\nAll ' + n(status.source_files) + ' source transcripts are still on disk.\n';
+  }
+  warning += '\nA timestamped backup is saved next to the database first.\n\n' +
+    'Only a rebuild fixes genuinely wrong data \u2014 for stale data, use Rescan instead.';
+
+  if (!confirm(warning)) return;
+
+  btn.disabled = true;
+  btn.textContent = 'Rebuilding...';
+  try {
+    const resp = await fetch('/api/rebuild', { method: 'POST' });
+    const d = await resp.json();
+    if (d.error) throw new Error(d.error);
+    btn.textContent = 'Rebuilt';
+    await loadData();
+    if (d.turns_lost > 0) {
+      alert('Rebuild complete.\n\n' + n(d.turns_lost) + ' turns could not be reconstructed ' +
+            '(their transcripts were already pruned).\n\nThe previous database was backed up to:\n' +
+            d.backup);
+    }
+  } catch(e) {
+    btn.textContent = 'Rebuild failed';
+    console.error(e);
+  }
+  setTimeout(() => { btn.textContent = 'Rebuild\u2026'; btn.disabled = false; }, 3000);
 }
 
 // ── Data loading ───────────────────────────────────────────────────────────
@@ -1840,9 +2376,12 @@ async function loadData() {
     if (isFirstLoad) {
       // Restore range from URL, mark active button
       selectedRange = readURLRange();
-      document.querySelectorAll('.range-btn').forEach(btn =>
+      document.querySelectorAll('#range-buttons .range-btn').forEach(btn =>
         btn.classList.toggle('active', btn.dataset.range === selectedRange)
       );
+      // Restore account selection and build its switcher
+      selectedAccount = readURLAccount(d.all_accounts || []);
+      buildAccountUI(d.all_accounts || []);
       // Mark default TZ button active
       document.querySelectorAll('.tz-btn').forEach(btn =>
         btn.classList.toggle('active', btn.dataset.tz === hourlyTZ)
@@ -1853,7 +2392,14 @@ async function loadData() {
       updateModelSortIcons();
       updateProjectSortIcons();
       updateProjectBranchSortIcons();
+      renderPlanChip();
       renderInvoiceList();
+      setBudgetView('week');
+      refreshBudgetInputs();
+      renderBudgetTable();
+      if (!currentPlan && invoices.length === 0) {
+        setTimeout(() => openPlanEditor(true), 400);
+      }
     }
 
     applyFilter();
@@ -1923,6 +2469,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
 
+        elif path == "/api/scan-status":
+            # Feeds the rebuild confirmation prompt with real numbers
+            self._send_json(scan_status(DB_PATH))
+
         elif path == "/icon.svg":
             icon = find_icon_file()
             if icon is None:
@@ -1941,31 +2491,29 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
 
+    def _send_json(self, payload, status=200):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self):
         path = urlparse(self.path).path
-        if path == "/api/rescan":
-            # Full rebuild: delete DB and rescan from scratch.
-            # Pass DB_PATH / DEFAULT_PROJECTS_DIRS explicitly so tests that
-            # patch the module globals are honored (scan's defaults are
-            # frozen at def time and would otherwise target the real paths).
-            import scanner
-            db_path = DB_PATH
-            if db_path.exists():
-                db_path.unlink()
-            result = scanner.scan(
-                db_path=db_path,
-                projects_dirs=scanner.DEFAULT_PROJECTS_DIRS,
-                verbose=False,
-            )
-            body = json.dumps(result).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-        else:
+        # /api/rescan is incremental and preserves history; /api/rebuild is the
+        # destructive from-scratch path and takes a backup first.
+        if path not in ("/api/rescan", "/api/rebuild"):
             self.send_response(404)
             self.end_headers()
+            return
+
+        try:
+            result = run_scan(db_path=DB_PATH, rebuild=(path == "/api/rebuild"))
+        except Exception as e:
+            self._send_json({"error": "Scan failed: %s" % e}, status=500)
+            return
+        self._send_json(result)
 
 
 def serve(host=None, port=None):
