@@ -9,7 +9,15 @@ Claude Code writes detailed usage logs locally — token counts, models, session
 
 ![Claude Usage Dashboard](docs/screenshot.png)
 
-**Created by:** [The Product Compass Newsletter](https://www.productcompass.pm)
+**Created by:** [The Product Compass Newsletter](https://www.productcompass.pm) · original project: [phuryn/claude-usage](https://github.com/phuryn/claude-usage) (MIT)
+
+> **About this fork.** This repo is based on upstream v1.2.4 and adds:
+> - **Multi-account attribution** — several Claude accounts on one machine (`CLAUDE_CONFIG_DIR` → `~/.claude`, `~/.claude-<name>`, …) are detected and each session is attributed to its account; filter the dashboard per account or view them combined.
+> - **Real Cost** — pick your plan (Pro / Max) or enter your actual invoices; the dashboard scales its API-price estimate to what you really paid, per month and per account. Invoices live only in your browser's `localStorage`.
+> - **Project groups** and **Fable 5 pricing**.
+> - **Safe rescans** — the Rescan button is incremental and never drops history; a separate *Rebuild* backs the DB up before starting from scratch (Claude Code prunes old transcripts, so the DB often holds history the files no longer do).
+>
+> It does not include upstream's later Codex support (v1.3+). For that, use [phuryn/claude-usage](https://github.com/phuryn/claude-usage).
 
 ---
 
@@ -38,27 +46,41 @@ Captures usage from:
 
 No `pip install`, no virtual environment, no build step.
 
-### macOS / Linux (Homebrew)
+### macOS / Linux
 ```
-brew install --formula https://raw.githubusercontent.com/phuryn/claude-usage/main/Formula/claude-usage.rb
-claude-usage dashboard
-```
-
-After install, the `claude-usage` command is on your `PATH` and accepts the same subcommands as `python cli.py` (`scan`, `today`, `stats`, `dashboard`).
-
-### macOS / Linux (clone)
-```
-git clone https://github.com/phuryn/claude-usage
+git clone https://github.com/PhilippSolay/claude-usage
 cd claude-usage
 python3 cli.py dashboard
 ```
 
 ### Windows
 ```
-git clone https://github.com/phuryn/claude-usage
+git clone https://github.com/PhilippSolay/claude-usage
 cd claude-usage
 python cli.py dashboard
 ```
+
+The dashboard opens at <http://localhost:8080>. Everything stays on your machine: the only network request is Chart.js from a CDN.
+
+> The Homebrew formula in `Formula/` and the VS Code Marketplace extension below install **upstream** code, without this fork's additions.
+
+### Let your coding agent set it up
+
+Paste this into Claude Code, Codex, or any agent with shell access:
+
+```text
+Set up the Claude Code usage dashboard from https://github.com/PhilippSolay/claude-usage for me.
+
+1. Check that Python 3.8+ is available (`python3 --version`, or `python --version` on Windows). It needs no packages — do not create a venv or pip install anything.
+2. Clone the repo into my usual code folder (ask me where if you don't know), or `git pull` if it's already cloned.
+3. Run the tests once: `python3 -m unittest discover -s tests`. All must pass.
+4. Run `python3 cli.py scan`, then `python3 cli.py today` and show me the output.
+5. Start the dashboard in the background: `python3 cli.py dashboard` (add `--no-browser` if you'll open it for me yourself). If port 8080 is taken, use `PORT=8090 python3 cli.py dashboard`. Then give me the URL.
+
+Rules: it only reads ~/.claude/** and writes ~/.claude/usage.db. Never delete usage.db — it keeps history that Claude Code has already pruned from the transcripts. Don't bind to 0.0.0.0 unless I ask. If I use several Claude accounts (~/.claude-<name> dirs), tell me which ones it found.
+```
+
+Agents working *on* the code (not just running it) should read [AGENTS.md](AGENTS.md) first.
 
 
 ---
@@ -115,10 +137,11 @@ Claude Code writes one JSONL file per session to `~/.claude/projects/`. Each lin
 
 Costs are calculated using **Anthropic API pricing as of April 2026** ([claude.com/pricing#api](https://claude.com/pricing#api)).
 
-**Only models whose name contains `opus`, `sonnet`, or `haiku` are included in cost calculations.** Local models, unknown models, and any other model names are excluded (shown as `n/a`).
+**Only models whose name contains `fable`, `opus`, `sonnet`, or `haiku` are included in cost calculations.** Local models, unknown models, and any other model names are excluded (shown as `n/a`).
 
 | Model | Input | Output | Cache Write | Cache Read |
 |-------|-------|--------|------------|-----------|
+| claude-fable-5 | $10.00/MTok | $50.00/MTok | $12.50/MTok | $1.00/MTok |
 | claude-opus-4-7 | $5.00/MTok | $25.00/MTok | $6.25/MTok | $0.50/MTok |
 | claude-opus-4-6 | $5.00/MTok | $25.00/MTok | $6.25/MTok | $0.50/MTok |
 | claude-sonnet-4-6 | $3.00/MTok | $15.00/MTok | $3.75/MTok | $0.30/MTok |
@@ -148,6 +171,8 @@ See [vscode-extension/README.md](vscode-extension/README.md) for settings, comma
 | File | Purpose |
 |------|---------|
 | `scanner.py` | Parses JSONL transcripts, writes to `~/.claude/usage.db` |
+| `accounts.py` | Discovers local Claude accounts and attributes sessions to them |
+| `AGENTS.md` | Architecture notes and invariants for coding agents working on the repo |
 | `dashboard.py` | HTTP server + single-page HTML/JS dashboard |
 | `cli.py` | `scan`, `today`, `stats`, `dashboard` commands |
 | `Formula/claude-usage.rb` | Homebrew formula — install with `brew install --formula <raw-url>` |
