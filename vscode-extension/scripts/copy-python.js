@@ -11,7 +11,7 @@ const path = require("node:path");
 
 const repoRoot = path.resolve(__dirname, "..", "..");
 const targetDir = path.resolve(__dirname, "..", "python");
-const files = ["cli.py", "scanner.py", "dashboard.py"];
+const files = ["cli.py", "scanner.py", "dashboard.py", "accounts.py"];
 
 fs.mkdirSync(targetDir, { recursive: true });
 

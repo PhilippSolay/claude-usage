@@ -2,16 +2,31 @@
 dashboard.py - Local web dashboard served on localhost:8080.
 """
 
+import ipaddress
 import json
 import os
+import re
 import shutil
 import sqlite3
+import threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone
 
-DB_PATH = Path.home() / ".claude" / "usage.db"
+from scanner import LONG_CONTEXT_SQL, VERSION, init_db, local_timestamp_sql
+
+DB_PATH = Path(os.environ.get("CLAUDE_USAGE_DB", Path.home() / ".claude" / "usage.db"))
+
+# Which surface is rendering the dashboard: "web" (standalone `cli.py dashboard`)
+# or "vscode" (embedded in the extension's sidebar webview). serve() sets this
+# from the --surface flag the extension passes. The footer reads it to decide
+# what to show — the web build promotes the VS Code extension and offers a
+# "check GitHub for a newer release" update link; the embedded build shows just
+# the version (VS Code updates the extension itself, and a GitHub-release check
+# would misfire there because the Marketplace publish lags the GitHub release).
+SURFACE = "web"
+RESCAN_LOCK = threading.Lock()
 
 
 def _db_counts(db_path):
@@ -19,7 +34,7 @@ def _db_counts(db_path):
     if not Path(db_path).exists():
         return (0, 0)
     try:
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30.0)
         try:
             sessions = conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
             turns = conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0]
@@ -40,7 +55,7 @@ def _source_file_status(db_path):
     if not Path(db_path).exists():
         return (0, 0)
     try:
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30.0)
         try:
             rows = conn.execute("SELECT path FROM processed_files").fetchall()
         finally:
@@ -73,8 +88,7 @@ def _backup_db(db_path):
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     base = db_path.name + "." + stamp
     backup = db_path.with_name(base + ".bak")
-    # Two rebuilds inside the same second would otherwise collide, and the
-    # second would overwrite a good backup with an already-truncated DB
+    # Two rebuilds inside the same second would otherwise collide
     suffix = 2
     while backup.exists():
         backup = db_path.with_name("%s-%d.bak" % (base, suffix))
@@ -83,18 +97,18 @@ def _backup_db(db_path):
     return backup
 
 
-def run_scan(db_path=None, rebuild=False):
-    """Scan transcripts into the DB.
+def run_scan(db_path=None, rebuild=False, projects_dirs=None):
+    """Scan transcripts into the DB. Callers hold RESCAN_LOCK.
 
-    Incremental by default — existing rows are preserved and `scan()` fills in
-    anything new, which is what "my data looks stale" actually calls for.
+    Incremental by default: existing rows are preserved and scan() fills in
+    anything new.
 
     `rebuild=True` is the destructive path: it backs the DB up, deletes it, and
     reconstructs purely from the transcripts still on disk. Anything sourced
     from a since-pruned file is lost, hence the backup.
 
-    DB_PATH / DEFAULT_PROJECTS_DIRS are passed explicitly because scan()'s
-    default arguments are frozen at def time and would ignore patched globals.
+    db_path is passed explicitly because scan()'s default arguments are frozen
+    at def time and would ignore a patched dashboard.DB_PATH.
     """
     import scanner
 
@@ -106,11 +120,7 @@ def run_scan(db_path=None, rebuild=False):
         backup = _backup_db(db_path)
         db_path.unlink()
 
-    result = scanner.scan(
-        db_path=db_path,
-        projects_dirs=scanner.DEFAULT_PROJECTS_DIRS,
-        verbose=False,
-    )
+    result = scanner.scan(db_path=db_path, projects_dirs=projects_dirs, verbose=False)
 
     after_sessions, after_turns = _db_counts(db_path)
     return {
@@ -125,28 +135,25 @@ def run_scan(db_path=None, rebuild=False):
     }
 
 
-def _has_column(conn, table, column):
-    """True if `table` has `column`. Used to stay compatible with a DB written
-    before the account column existed — the dashboard is often opened against
-    an old database before the user has run a fresh scan."""
-    try:
-        rows = conn.execute("PRAGMA table_info(%s)" % table).fetchall()
-    except sqlite3.DatabaseError:
-        return False
-    return any(r["name"] == column for r in rows)
-
-
 def get_dashboard_data(db_path=DB_PATH):
     if not db_path.exists():
         return {"error": "Database not found. Run: python cli.py scan"}
 
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30.0)
+    # The dashboard reads while a background scan may be committing (cmd_dashboard
+    # serves first, scans in a background thread; /api/rescan scans in-process too).
+    # Wait briefly for write locks instead of raising "database is locked".
     conn.row_factory = sqlite3.Row
-
-    # Pre-account databases have no such column; fall back to a constant so
-    # every row reads as unattributed and the switcher simply stays hidden.
-    turns_account = "COALESCE(account, '')" if _has_column(conn, "turns", "account") else "''"
-    sessions_account = "COALESCE(account, '')" if _has_column(conn, "sessions", "account") else "''"
+    # Ensure the schema is current before querying. cmd_dashboard binds and serves
+    # *before* its background scan runs init_db, so on the first load after an
+    # upgrade a pre-existing DB may still be on the old schema — the subagent
+    # queries below reference the `agents` table and the `is_subagent`/`agent_id`
+    # columns and would raise "no such table: agents" until the scan caught up.
+    # init_db is idempotent (CREATE ... IF NOT EXISTS + additive column checks),
+    # so this is a cheap no-op once migrated.
+    init_db(conn)
+    # Keep the totals and session breakdown on the same database snapshot.
+    conn.execute("BEGIN")
 
     # ── All models (for filter UI) ────────────────────────────────────────────
     # GROUP BY uses the normalised expression too so NULL and '' don't end up
@@ -160,83 +167,108 @@ def get_dashboard_data(db_path=DB_PATH):
     all_models = [r["model"] for r in model_rows]
 
     # ── Accounts present in the data (for the account switcher) ───────────────
-    # `account` is NULL for sessions the scanner couldn't attribute; those are
-    # reachable only from the combined view, so they get no button of their own.
+    # `account` is NULL for rows the scanner couldn't attribute (and for every
+    # Codex row); those are reachable only from the combined view.
     account_rows = conn.execute("""
-        SELECT %s as account, SUM(input_tokens + output_tokens) as tokens
+        SELECT COALESCE(account, '') as account, SUM(input_tokens + output_tokens) as tokens
         FROM turns
-        GROUP BY %s
+        GROUP BY COALESCE(account, '')
         HAVING account != ''
         ORDER BY tokens DESC
-    """ % (turns_account, turns_account)).fetchall()
+    """).fetchall()
     all_accounts = [{
         "account": r["account"],
-        # Emails make for wide buttons — show the local part, full value on hover
+        # Emails make for wide controls: show the local part, full value on hover
         "label":   r["account"].split("@")[0] if "@" in r["account"] else r["account"],
     } for r in account_rows]
 
-    # ── Daily per-model, ALL history (client filters by range) ────────────────
-    daily_rows = conn.execute("""
-        SELECT
-            substr(timestamp, 1, 10)   as day,
-            COALESCE(NULLIF(model, ''), 'unknown') as model,
-            %s                         as account,
-            SUM(input_tokens)          as input,
-            SUM(output_tokens)         as output,
-            SUM(cache_read_tokens)     as cache_read,
-            SUM(cache_creation_tokens) as cache_creation,
-            COUNT(*)                   as turns
-        FROM turns
-        GROUP BY day, COALESCE(NULLIF(model, ''), 'unknown'), %s
-        ORDER BY day, model
-    """ % (turns_account, turns_account)).fetchall()
+    local_day = local_timestamp_sql("timestamp")
 
-    daily_by_model = [{
-        "day":            r["day"],
-        "model":          r["model"],
-        "account":        r["account"],
-        "input":          r["input"] or 0,
-        "output":         r["output"] or 0,
-        "cache_read":     r["cache_read"] or 0,
-        "cache_creation": r["cache_creation"] or 0,
-        "turns":          r["turns"] or 0,
-    } for r in daily_rows]
-
-    # ── Hourly per-day per-model (client filters by range + TZ-shifts) ────────
-    # Timestamps are ISO8601 UTC (e.g. "2026-04-08T09:30:00Z"); chars 12-13 = hour.
-    hourly_rows = conn.execute("""
+    # ── Hourly per-day per-model ────────────────────────────────────────────
+    # Keep both hours so the toggle respects each timestamp's offset.
+    hourly_rows = conn.execute(f"""
         SELECT
-            substr(timestamp, 1, 10)                  as day,
+            source,
+            {local_timestamp_sql("timestamp", "%Y-%m-%dT%H")} as local_bucket,
             CAST(substr(timestamp, 12, 2) AS INTEGER) as hour,
             COALESCE(NULLIF(model, ''), 'unknown')    as model,
-            %s                                        as account,
+            COALESCE(account, '')                     as account,
             SUM(output_tokens)                        as output,
             COUNT(*)                                  as turns
         FROM turns
         WHERE timestamp IS NOT NULL AND length(timestamp) >= 13
-        GROUP BY day, hour, COALESCE(NULLIF(model, ''), 'unknown'), %s
-        ORDER BY day, hour, model
-    """ % (turns_account, turns_account)).fetchall()
+        GROUP BY source, local_bucket, hour, COALESCE(NULLIF(model, ''), 'unknown'),
+                 COALESCE(account, '')
+        ORDER BY local_bucket, hour, model
+    """).fetchall()
 
+    # Validate grouped rows here to avoid a second SQL time conversion per turn.
     hourly_by_model = [{
-        "day":     r["day"],
-        "hour":    r["hour"] if r["hour"] is not None else 0,
-        "model":   r["model"],
+        "source": r["source"],
+        "day":    r["local_bucket"][:10],
+        "hour":   r["hour"],
+        "local_hour": int(r["local_bucket"][11:]),
+        "model":  r["model"],
         "account": r["account"],
-        "output":  r["output"] or 0,
-        "turns":   r["turns"] or 0,
-    } for r in hourly_rows]
+        "output": r["output"] or 0,
+        "turns":  r["turns"] or 0,
+    } for r in hourly_rows if r["local_bucket"] is not None and 0 <= r["hour"] < 24]
 
     # ── All sessions (client filters by range and model) ──────────────────────
-    session_rows = conn.execute("""
+    session_rows = conn.execute(f"""
         SELECT
-            session_id, project_name, first_timestamp, last_timestamp,
+            session_id, source, project_name, first_timestamp, last_timestamp,
             total_input_tokens, total_output_tokens,
-            total_cache_read, total_cache_creation, model, turn_count,
-            git_branch, %s as account
+            total_cache_read, total_cache_creation, total_cache_creation_1h,
+            model, turn_count, git_branch, topic, COALESCE(account, '') as account,
+            {local_timestamp_sql("last_timestamp", "%Y-%m-%d %H:%M")} as last_local
         FROM sessions
         ORDER BY last_timestamp DESC
-    """ % sessions_account).fetchall()
+    """).fetchall()
+
+    # Cards and session tables share the same day/model buckets and pricing.
+    # An empty day keeps undated usage in All Time without matching a range.
+    breakdown_rows = conn.execute(f"""
+        SELECT
+            session_id, source, {LONG_CONTEXT_SQL} AS long_context,
+            COALESCE({local_day}, '') as day,
+            COALESCE(NULLIF(model, ''), 'unknown') as model,
+            SUM(input_tokens)          as input,
+            SUM(output_tokens)         as output,
+            SUM(cache_read_tokens)     as cache_read,
+            SUM(cache_creation_tokens) as cache_creation,
+            SUM(cache_creation_1h_tokens) as cache_creation_1h,
+            COUNT(*) as turns
+        FROM turns
+        GROUP BY session_id, source, day, COALESCE(NULLIF(model, ''), 'unknown'), long_context
+    """).fetchall()
+
+    session_accounts = {(r["session_id"], r["source"]): r["account"] for r in session_rows}
+    session_breakdown = {}
+    session_daily = {}
+    daily_totals = {}
+    codex_models = set()
+    for r in breakdown_rows:
+        session_id, day, model = r["session_id"], r["day"], r["model"]
+        source, long_context = r["source"], bool(r["long_context"])
+        if source == "codex":
+            codex_models.add(model)
+        session_key = (session_id, source)
+        price_key = (model, long_context)
+        price_fields = {"model": model, "source": source, "long_context": long_context}
+        account = session_accounts.get(session_key, "")
+        by_model = session_breakdown.setdefault(session_key, {})
+        model_totals = by_model.setdefault(price_key, dict(price_fields))
+        daily = {**price_fields, "day": day, "turns": r["turns"]}
+        day_totals = daily_totals.setdefault(
+            (day, source, account, *price_key),
+            {**price_fields, "account": account, "day": day, "turns": 0})
+        day_totals["turns"] += daily["turns"]
+        for field in ("input", "output", "cache_read", "cache_creation", "cache_creation_1h"):
+            daily[field] = r[field] or 0
+            model_totals[field] = model_totals.get(field, 0) + daily[field]
+            day_totals[field] = day_totals.get(field, 0) + daily[field]
+        session_daily.setdefault(session_key, []).append(daily)
 
     sessions_all = []
     for r in session_rows:
@@ -246,13 +278,19 @@ def get_dashboard_data(db_path=DB_PATH):
             duration_min = round((t2 - t1).total_seconds() / 60, 1)
         except Exception:
             duration_min = 0
+        session_key = (r["session_id"], r["source"])
         sessions_all.append({
-            "session_id":    r["session_id"][:8],
+            # Full id: the table truncates for display, but the CSV export
+            # needs the whole thing (an 8-char prefix isn't uniquely useful).
+            "session_id":    r["session_id"],
+            "source":        r["source"],
             "project":       r["project_name"] or "unknown",
             "branch":        r["git_branch"] or "",
             "account":       r["account"] or "",
-            "last":          (r["last_timestamp"] or "")[:16].replace("T", " "),
-            "last_date":     (r["last_timestamp"] or "")[:10],
+            "topic":         r["topic"] or "",
+            "last":          r["last_local"] or "",
+            "last_date":     (r["last_local"] or "")[:10],
+            "last_timestamp": r["last_timestamp"] or "",
             "duration_min":  duration_min,
             "model":         r["model"] or "unknown",
             "turns":         r["turn_count"] or 0,
@@ -260,17 +298,114 @@ def get_dashboard_data(db_path=DB_PATH):
             "output":        r["total_output_tokens"] or 0,
             "cache_read":    r["total_cache_read"] or 0,
             "cache_creation": r["total_cache_creation"] or 0,
+            "cache_creation_1h": r["total_cache_creation_1h"] or 0,
+            "by_model":      list(session_breakdown.get(session_key, {}).values()),
+            "by_day_model":  session_daily.get(session_key, []),
         })
+
+    # ── Subagent breakdown by type, by day & model ────────────────────────────
+    # JOIN turns to agents (parent tool_result metadata captured by the scanner).
+    # acompact-* ids are Claude Code's auto-compaction subagent (no parent
+    # dispatch record); anything else without a match is shown as 'unknown'.
+    AGENT_TYPE_EXPR = (
+        "COALESCE(a.agent_type, "
+        "CASE WHEN t.agent_id LIKE 'acompact-%' THEN 'auto-compact' "
+        "ELSE 'unknown' END)"
+    )
+
+    subagent_daily_rows = conn.execute(f"""
+        SELECT
+            COALESCE({local_timestamp_sql("t.timestamp")}, '') as day,
+            {AGENT_TYPE_EXPR}                        as agent_type,
+            COALESCE(NULLIF(t.model, ''), 'unknown') as model,
+            COALESCE(t.account, '')                  as account,
+            SUM(t.input_tokens)                      as input,
+            SUM(t.output_tokens)                     as output,
+            SUM(t.cache_read_tokens)                 as cache_read,
+            SUM(t.cache_creation_tokens)             as cache_creation,
+            SUM(t.cache_creation_1h_tokens)          as cache_creation_1h,
+            COUNT(DISTINCT t.agent_id)               as dispatches,
+            COUNT(*)                                 as turns
+        FROM turns t
+        LEFT JOIN agents a ON t.agent_id = a.agent_id
+        WHERE t.source = 'claude' AND t.is_subagent = 1
+        GROUP BY day, agent_type, model, COALESCE(t.account, '')
+        ORDER BY day, agent_type
+    """).fetchall()
+
+    subagent_by_type = [{
+        "day":            r["day"],
+        "agent_type":     r["agent_type"],
+        "model":          r["model"],
+        "account":        r["account"],
+        "input":          r["input"] or 0,
+        "output":         r["output"] or 0,
+        "cache_read":     r["cache_read"] or 0,
+        "cache_creation": r["cache_creation"] or 0,
+        "cache_creation_1h": r["cache_creation_1h"] or 0,
+        "dispatches":     r["dispatches"] or 0,
+        "turns":          r["turns"] or 0,
+    } for r in subagent_daily_rows]
+
+    # ── Top individual subagent dispatches (one row per agent_id) ─────────────
+    top_dispatch_rows = conn.execute(f"""
+        SELECT
+            t.agent_id                               as agent_id,
+            {AGENT_TYPE_EXPR}                        as agent_type,
+            COALESCE(NULLIF(t.model, ''), 'unknown') as model,
+            {local_timestamp_sql("MIN(t.timestamp)", "%Y-%m-%d %H:%M")} as start_local,
+            MAX(COALESCE(t.account, ''))             as account,
+            SUM(t.input_tokens)                      as input,
+            SUM(t.output_tokens)                     as output,
+            SUM(t.cache_read_tokens)                 as cache_read,
+            SUM(t.cache_creation_tokens)             as cache_creation,
+            SUM(t.cache_creation_1h_tokens)          as cache_creation_1h,
+            COUNT(*)                                 as turns,
+            a.dispatched_in_session                  as parent_session,
+            a.total_duration_ms                      as duration_ms,
+            a.tool_use_count                         as tool_uses,
+            a.status                                 as status
+        FROM turns t
+        LEFT JOIN agents a ON t.agent_id = a.agent_id
+        WHERE t.source = 'claude' AND t.is_subagent = 1 AND t.agent_id IS NOT NULL
+        GROUP BY t.agent_id
+        ORDER BY (SUM(t.input_tokens) + SUM(t.output_tokens)
+                  + SUM(t.cache_read_tokens) + SUM(t.cache_creation_tokens)) DESC
+    """).fetchall()
+
+    top_dispatches = [{
+        "source":         "claude",
+        "agent_id":       r["agent_id"],
+        "agent_type":     r["agent_type"],
+        "model":          r["model"],
+        "start":          r["start_local"] or "",
+        "start_date":     (r["start_local"] or "")[:10],
+        "account":        r["account"],
+        "input":          r["input"] or 0,
+        "output":         r["output"] or 0,
+        "cache_read":     r["cache_read"] or 0,
+        "cache_creation": r["cache_creation"] or 0,
+        "cache_creation_1h": r["cache_creation_1h"] or 0,
+        "turns":          r["turns"] or 0,
+        "duration_ms":    r["duration_ms"],
+        "tool_uses":      r["tool_uses"],
+        "status":         r["status"],
+    } for r in top_dispatch_rows]
 
     conn.close()
 
+    now = datetime.now(timezone.utc).astimezone()
     return {
         "all_models":      all_models,
         "all_accounts":    all_accounts,
-        "daily_by_model":  daily_by_model,
+        "codex_models":    sorted(codex_models),
+        "daily_by_model":  [daily_totals[key] for key in sorted(daily_totals)],
         "hourly_by_model": hourly_by_model,
         "sessions_all":    sessions_all,
-        "generated_at":    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "subagent_by_type": subagent_by_type,
+        "top_dispatches":  top_dispatches,
+        "generated_at":    now.strftime("%Y-%m-%d %H:%M:%S"),
+        "server_utc_offset_minutes": int(now.utcoffset().total_seconds() / 60),
     }
 
 
@@ -280,7 +415,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Claude Code Usage Dashboard</title>
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"
+        integrity="sha384-e6nUZLBkQ86NJ6TVVKAeSaK8jWa3NhkYWZFomE39AvDbQWeie9PlQqM3pmYW5d1g"
+        crossorigin="anonymous"></script>
+<script>window.APP_CONFIG = __APP_CONFIG_JSON__;</script>
 <style>
   :root {
     --bg: #161617;      /* page base */
@@ -288,12 +426,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     --border: #2C2D2E;
     --text: #BFBFBF;
     --muted: #4F4F50;
+    --detail: #8B8B8D;
+    --control-edge: #6F6F70;
     --accent: #d97757;
     --blue: #48A0C7;
     --green: #74C991;
     --red: #C74E39;
     --raised: #2E2F31;  /* hover / raised surfaces — top of the elevation ladder */
     --selected: #262626;  /* selected chips / tabs (neutral, not accent) */
+    --jump-h: 45px;  /* sticky jump-bar height; JS keeps it in sync for scroll offsets */
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body { background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; font-size: 14px; }
@@ -334,22 +475,65 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   #filter-bar { background: var(--card); border-bottom: 1px solid var(--border); padding: 10px 24px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .filter-label { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); white-space: nowrap; }
   .filter-sep { width: 1px; height: 22px; background: var(--border); flex-shrink: 0; }
-  /* display:contents so the account controls sit in #filter-bar's flex flow
-     directly; the [hidden] rule is more specific so it still wins. */
-  #account-filter { display: contents; }
-  #account-filter[hidden] { display: none; }
-  #model-checkboxes { display: flex; flex-wrap: wrap; gap: 6px; }
-  .model-cb-label { display: flex; align-items: center; gap: 5px; padding: 3px 10px; border-radius: 20px; border: 1px solid var(--border); cursor: pointer; font-size: 12px; color: var(--muted); transition: border-color 0.15s, color 0.15s, background 0.15s; user-select: none; }
-  .model-cb-label:hover { border-color: var(--accent); color: var(--text); }
-  .model-cb-label.checked { background: var(--selected); border-color: var(--accent); color: var(--text); }
+  /* Model multi-select: a compact trigger in the bar that opens a grouped panel. */
+  .model-select { position: relative; flex-shrink: 0; }
+  .model-trigger { display: flex; align-items: center; gap: 8px; min-width: 170px; max-width: 320px; padding: 5px 10px; background: var(--card); border: 1px solid var(--border); border-radius: 6px; color: var(--text); font-size: 12px; cursor: pointer; transition: border-color 0.15s; }
+  .model-trigger:hover, .model-trigger.open { border-color: var(--accent); }
+  #model-trigger-label { flex: 1; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .model-caret { color: var(--muted); font-size: 10px; flex-shrink: 0; transition: transform 0.15s; }
+  .model-trigger.open .model-caret { transform: rotate(180deg); }
+  .model-panel { position: absolute; top: calc(100% + 6px); left: 0; z-index: 50; min-width: 250px; max-width: 340px; max-height: 360px; overflow-y: auto; background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 8px; box-shadow: 0 8px 24px rgba(0,0,0,0.35); }
+  .model-panel[hidden] { display: none; }
+  .model-panel-actions { display: flex; gap: 6px; padding-bottom: 8px; margin-bottom: 4px; border-bottom: 1px solid var(--border); }
+  .model-group-label { font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); padding: 8px 8px 4px; }
+  .model-cb-label { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 6px; cursor: pointer; font-size: 12px; color: var(--muted); transition: background 0.12s, color 0.12s; user-select: none; }
+  .model-cb-label:hover { background: var(--raised); color: var(--text); }
+  .model-cb-label.checked { color: var(--text); }
   .model-cb-label input { display: none; }
+  .model-cb-box { width: 15px; height: 15px; flex-shrink: 0; border-radius: 4px; border: 1px solid var(--border); display: flex; align-items: center; justify-content: center; font-size: 10px; line-height: 1; color: transparent; transition: background 0.12s, border-color 0.12s; }
+  .model-cb-label.checked .model-cb-box { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .model-cb-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .filter-btn { padding: 3px 10px; border-radius: 4px; border: 1px solid var(--border); background: transparent; color: var(--muted); font-size: 11px; cursor: pointer; white-space: nowrap; }
   .filter-btn:hover { border-color: var(--accent); color: var(--text); }
-  .range-group { display: flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; flex-shrink: 0; }
-  .range-btn { padding: 4px 13px; background: transparent; border: none; border-right: 1px solid var(--border); color: var(--muted); font-size: 12px; cursor: pointer; transition: background 0.15s, color 0.15s; }
-  .range-btn:last-child { border-right: none; }
-  .range-btn:hover { background: var(--raised); color: var(--text); }
-  .range-btn.active { background: var(--selected); color: var(--text); font-weight: 600; }
+  /* Date range — a compact dropdown. The old segmented button row (8 buttons)
+     wrapped badly in the narrow VS Code panel; a single select stays put. Styled
+     to match the model trigger. */
+  .range-select { position: relative; flex-shrink: 0; }
+  .range-select select { appearance: none; -webkit-appearance: none; min-width: 150px; padding: 5px 30px 5px 10px; background: var(--card); border: 1px solid var(--border); border-radius: 6px; color: var(--text); font-size: 12px; cursor: pointer; transition: border-color 0.15s; }
+  .range-select select:hover, .range-select select:focus { border-color: var(--accent); outline: none; }
+  .range-select::after { content: "\25BE"; position: absolute; right: 11px; top: 50%; transform: translateY(-50%); color: var(--muted); font-size: 10px; pointer-events: none; }
+  .range-select option { background: var(--card); color: var(--text); }
+  .filter-group { display: flex; align-items: center; gap: 10px; }
+  .tool-filter select { min-width: auto; border-color: var(--control-edge); }
+  .tool-filter .filter-label, .tool-filter .range-select::after { color: var(--detail); }
+  .tool-filter select:hover, .tool-filter select:focus { border-color: var(--accent); }
+  .tool-filter select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .tool-filter[hidden], .peak-legend[hidden] { display: none; }
+  .tool-column { white-space: nowrap; color: var(--detail); }
+  .source-note { color: var(--detail); font-size: 12px; }
+  @media (max-width: 768px) { .tool-filter select { min-height: 44px; } }
+  @media (max-width: 560px) {
+    #filter-bar:has(.tool-filter:not([hidden])) {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    #filter-bar:has(.tool-filter:not([hidden])) .filter-group {
+      align-items: stretch;
+      flex-direction: column;
+      gap: 4px;
+    }
+    #filter-bar:has(.tool-filter:not([hidden])) .filter-sep { display: none; }
+    #filter-bar:has(.tool-filter:not([hidden])) :is(.model-trigger, select) {
+      width: 100%;
+      min-width: 0;
+      min-height: 44px;
+    }
+    #filter-bar:has(.tool-filter:not([hidden])) .date-filter { grid-column: 1 / -1; }
+    #filter-bar:has(.tool-filter:not([hidden])) .model-panel {
+      max-width: min(340px, calc(100vw - 72px));
+      min-width: min(250px, calc(100vw - 72px));
+    }
+  }
 
   .container { max-width: 1400px; margin: 0 auto; padding: 24px; }
   .stats-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 16px; margin-bottom: 24px; }
@@ -366,8 +550,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .chart-card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 20px; min-width: 0; }
   .chart-card.wide { grid-column: 1 / -1; }
   .chart-card h2 { font-size: 13px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 16px; }
+  #sec-daily > h2, #sec-cache > h2 { color: var(--text); }
+  #sec-cache:has(.chart-wrap[hidden]) { align-self: start; }
   .chart-wrap { position: relative; height: 240px; }
   .chart-wrap.tall { height: 300px; }
+  .cache-summary { display: flex; flex-wrap: wrap; gap: 16px; margin-bottom: 16px; }
+  .cache-summary dt { font-size: 11px; }
+  .cache-summary dd { font-size: 22px; font-weight: 700; }
   .chart-header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 16px; }
   .chart-header h2 { margin-bottom: 0; }
   .chart-header-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
@@ -378,6 +567,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .tz-btn:hover { background: var(--raised); color: var(--text); }
   .tz-btn.active { background: var(--selected); color: var(--text); }
   .peak-legend { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; color: var(--muted); }
+  .peak-legend:has(#peak-legend-scope:not([hidden])) { color: var(--detail); }
   .peak-swatch { width: 10px; height: 10px; background: var(--red); border-radius: 2px; display: inline-block; }
 
   table { width: 100%; border-collapse: collapse; }
@@ -393,6 +583,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .cost-na { color: var(--muted); font-family: monospace; font-size: 11px; }
   .num { font-family: monospace; }
   .muted { color: var(--muted); }
+  .topic-cell { box-sizing: border-box; min-width: 160px; max-width: 260px; overflow-wrap: anywhere; font-size: 12px; color: var(--text); }
+  .untitled { color: var(--muted); font-style: italic; }
   .section-title { font-size: 13px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 12px; }
   .section-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
   .section-header .section-title { margin-bottom: 0; }
@@ -406,49 +598,100 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .show-more-link { color: var(--blue); text-decoration: none; font-size: 12px; cursor: pointer; }
   .show-more-link:hover { text-decoration: underline; }
 
+  /* Fork additions: project groups, invoices / plan, budget, modals */
   .group-actions { display: flex; gap: 6px; }
-  .group-empty { color: var(--muted); font-size: 13px; padding: 8px 0; }
-  .group-projects-cell { color: var(--muted); font-size: 12px; max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .group-empty { color: var(--detail); font-size: 13px; padding: 8px 0; }
+  .group-projects-cell { color: var(--detail); font-size: 12px; max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .modal-backdrop { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.55); z-index: 100; align-items: center; justify-content: center; padding: 20px; }
   .modal-backdrop.open { display: flex; }
   .modal { background: var(--card); border: 1px solid var(--border); border-radius: 10px; width: 100%; max-width: 520px; max-height: 90vh; display: flex; flex-direction: column; }
   .modal-header { padding: 16px 20px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; }
   .modal-header h3 { margin: 0; font-size: 14px; font-weight: 600; color: var(--text); }
-  .modal-close { background: none; border: none; color: var(--muted); font-size: 18px; cursor: pointer; line-height: 1; }
+  .modal-close { background: none; border: none; color: var(--detail); font-size: 18px; cursor: pointer; line-height: 1; }
   .modal-close:hover { color: var(--text); }
   .modal-body { padding: 16px 20px; overflow-y: auto; flex: 1; }
-  .modal-body label.field-label { display: block; font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 6px; }
-  .modal-body input[type=text] { width: 100%; background: var(--raised); border: 1px solid var(--border); color: var(--text); padding: 8px 10px; border-radius: 6px; font-size: 13px; box-sizing: border-box; }
-  .modal-body input[type=text]:focus { outline: none; border-color: var(--accent); }
+  .modal-body label.field-label { display: block; font-size: 12px; color: var(--detail); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 6px; }
+  .modal-body input[type=text], .modal-body input[type=date], .modal-body input[type=number] { width: 100%; background: var(--raised); border: 1px solid var(--border); color: var(--text); padding: 8px 10px; border-radius: 6px; font-size: 13px; box-sizing: border-box; }
+  .modal-body input:focus { outline: none; border-color: var(--accent); }
   .modal-projects { margin-top: 14px; border: 1px solid var(--border); border-radius: 6px; max-height: 280px; overflow-y: auto; }
   .modal-projects .proj-row { display: flex; align-items: center; gap: 8px; padding: 6px 10px; font-size: 13px; border-bottom: 1px solid var(--border); }
   .modal-projects .proj-row:last-child { border-bottom: none; }
   .modal-projects .proj-row.disabled { color: var(--muted); }
-  .modal-projects .proj-row .taken-tag { margin-left: auto; font-size: 11px; color: var(--muted); font-style: italic; }
+  .modal-projects .proj-row .taken-tag { margin-left: auto; font-size: 11px; color: var(--detail); font-style: italic; }
   .modal-footer { padding: 12px 20px; border-top: 1px solid var(--border); display: flex; justify-content: flex-end; gap: 8px; }
   .modal-btn { background: var(--card); border: 1px solid var(--border); color: var(--text); padding: 6px 14px; border-radius: 6px; cursor: pointer; font-size: 12px; }
   .modal-btn:hover { border-color: var(--accent); }
   .modal-btn.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
   .modal-btn.primary:hover { filter: brightness(1.1); }
-  .modal-error { color: var(--red, #d97171); font-size: 12px; margin-top: 8px; min-height: 16px; }
-  .modal-body input[type=date], .modal-body input[type=number] { width: 100%; background: var(--raised); border: 1px solid var(--border); color: var(--text); padding: 8px 10px; border-radius: 6px; font-size: 13px; box-sizing: border-box; }
-  .modal-body input[type=date]:focus, .modal-body input[type=number]:focus { outline: none; border-color: var(--accent); }
+  .modal-error { color: var(--red); font-size: 12px; margin-top: 8px; min-height: 16px; }
   .invoice-list { margin-top: 4px; display: flex; flex-direction: column; gap: 4px; max-height: 240px; overflow-y: auto; }
   .invoice-row { display: grid; grid-template-columns: 120px 1fr auto; align-items: center; gap: 12px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px; }
   .invoice-row .inv-amount { font-family: monospace; color: var(--green); }
-  .invoice-row .inv-delete { background: transparent; border: none; color: var(--muted); cursor: pointer; font-size: 14px; padding: 2px 6px; }
-  .invoice-row .inv-delete:hover { color: var(--red, #d97171); }
+  .invoice-row .inv-delete { background: transparent; border: none; color: var(--detail); cursor: pointer; font-size: 14px; padding: 2px 6px; }
+  .invoice-row .inv-delete:hover { color: var(--red); }
   .real-cost { color: var(--blue); font-family: monospace; }
   .export-btn.active { color: var(--text); border-color: var(--accent); background: var(--raised); }
-  .wasted-cost { color: var(--muted); font-family: monospace; }
-  .wasted-cost.hit { color: var(--red, #d97171); }
+  .budget-input { width: 110px; background: var(--raised); border: 1px solid var(--border); color: var(--text); padding: 3px 8px; border-radius: 5px; font-size: 11px; }
+  .budget-note { font-size: 11px; color: var(--detail); margin-bottom: 10px; }
+  .wasted-cost { color: var(--detail); font-family: monospace; }
+  .wasted-cost.hit { color: var(--red); }
 
   footer { border-top: 1px solid var(--border); padding: 20px 24px; margin-top: 8px; }
   .footer-content { max-width: 1400px; margin: 0 auto; }
   .footer-content p { color: var(--muted); font-size: 12px; line-height: 1.7; margin-bottom: 4px; }
+  .footer-content .pricing-note { color: var(--detail); }
   .footer-content p:last-child { margin-bottom: 0; }
   .footer-content a { color: var(--blue); text-decoration: none; }
   .footer-content a:hover { text-decoration: underline; }
+  .footer-content a.update-link { color: var(--accent); font-weight: 600; }
+
+  /* Jump bar — a sticky table-of-contents for a long report. Styled as a sibling
+     of the filter bar (same card surface + bottom border) so it reads as part of
+     the same control strip. It pins to the viewport top once the header/filter
+     scroll away. z-index sits below the model panel (50) so the dropdown still
+     overlays it. */
+  /* Sticky table-of-contents for the long report: three compact entries —
+     Overview, plus Graphs and Tables menus that reveal their sections on hover
+     (or keyboard focus). Stays small so it never crowds the narrow VS Code panel. */
+  #jump-bar { position: sticky; top: 0; z-index: 20; background: var(--card); border-bottom: 1px solid var(--border); padding: 7px 24px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; box-shadow: 0 2px 8px rgba(0,0,0,0.18); }
+  .jump-menu { position: relative; }
+  .jump-trigger { display: inline-flex; align-items: center; gap: 6px; padding: 3px 11px; border-radius: 6px; border: 1px solid transparent; background: transparent; color: var(--muted); font-size: 12px; cursor: pointer; transition: background 0.12s, color 0.12s, border-color 0.12s; }
+  .jump-trigger svg { display: block; }
+  .jump-caret { font-size: 9px; }
+  .jump-trigger:hover, .jump-menu:focus-within .jump-trigger { color: var(--text); background: var(--raised); }
+  .jump-trigger.active { color: var(--text); border-color: var(--border); }
+  .jump-panel { position: absolute; top: calc(100% + 5px); left: 0; z-index: 50; min-width: 160px; display: none; flex-direction: column; gap: 2px; padding: 6px; background: var(--card); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,0.35); }
+  /* Invisible bridge over the 5px gap so the menu doesn't close as the pointer
+     travels from the trigger down to the panel. */
+  .jump-panel::before { content: ""; position: absolute; left: 0; right: 0; top: -8px; height: 8px; }
+  .jump-menu-end .jump-panel { left: auto; right: 0; }
+  .jump-menu:hover .jump-panel, .jump-menu:focus-within .jump-panel { display: flex; }
+  .jump-link { padding: 3px 11px; border-radius: 6px; border: 1px solid transparent; background: transparent; color: var(--muted); font-size: 12px; cursor: pointer; white-space: nowrap; transition: background 0.12s, color 0.12s, border-color 0.12s; }
+  .jump-panel .jump-link { display: block; width: 100%; text-align: left; padding: 5px 10px; }
+  .jump-link:hover { color: var(--text); background: var(--raised); }
+  .jump-link.active { color: var(--text); background: var(--selected); border-color: var(--border); font-weight: 600; }
+  /* Inline info affordance (e.g. the dispatches table) — native title tooltip. */
+  .info-icon { display: inline-flex; align-items: center; vertical-align: middle; margin-left: 3px; color: var(--muted); cursor: help; }
+  .info-icon svg { display: block; }
+  .info-icon:hover { color: var(--text); }
+  /* Anchored sections clear the sticky bar when jumped/collapsed to. */
+  .stats-row, .chart-card, .table-card { scroll-margin-top: calc(var(--jump-h) + 14px); }
+
+  /* Collapsible cards — a full section fold, independent of in-table Show
+     more/less (which only pages rows). Collapsing hides the card body and its
+     header controls, leaving just the caret + title. State persists per card in
+     localStorage. */
+  .card-caret { display: inline-block; width: 0.9em; margin-right: 7px; font-size: 14px; line-height: 1; color: inherit; transform: rotate(90deg); transition: transform 0.15s; }
+  .collapsed .card-caret { transform: rotate(0deg); }
+  .chart-card > h2, .chart-header > h2, .section-title { cursor: pointer; user-select: none; }
+  .chart-card > h2:hover, .chart-header > h2:hover, .section-title:hover { color: var(--text); }
+  .jump-link:focus-visible, .jump-trigger:focus-visible, .info-icon:focus-visible, .chart-card > h2:focus-visible, .chart-header > h2:focus-visible, .section-title:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .chart-card.collapsed > h2, .chart-card.collapsed > .chart-header { margin-bottom: 0; }
+  .table-card.collapsed > .section-title, .table-card.collapsed > .section-header { margin-bottom: 0; }
+  .chart-card.collapsed > *:not(h2):not(.chart-header),
+  .chart-card.collapsed .chart-header > *:not(h2),
+  .table-card.collapsed > *:not(.section-title):not(.section-header),
+  .table-card.collapsed .section-header > *:not(.section-title) { display: none; }
 
   @media (max-width: 768px) { .charts-grid { grid-template-columns: 1fr; } .chart-card.wide { grid-column: 1; } }
 </style>
@@ -461,48 +704,121 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   </div>
   <div class="meta" id="meta">Loading...</div>
   <div class="header-actions">
-    <button id="rescan-btn" onclick="triggerRescan()" title="Scan for new activity and add it to the database. Existing history is always kept.">&#x21bb; Rescan</button>
+    <button id="rescan-btn" onclick="triggerRescan()" title="Scan for new usage since the last update. Adds new turns without affecting existing history.">&#x21bb; Rescan</button>
     <button id="rebuild-btn" onclick="triggerRebuild()" title="Delete the database and rebuild it from the transcripts still on disk. Claude Code prunes old transcripts, so this can permanently drop history. A backup is taken first.">Rebuild&hellip;</button>
   </div>
 </header>
 
 <div id="filter-bar">
-  <!-- Hidden unless the machine actually has more than one Claude account -->
-  <span id="account-filter" hidden>
-    <div class="filter-label">Account</div>
-    <div class="range-group" id="account-buttons"></div>
-    <div class="filter-sep"></div>
-  </span>
-  <div class="filter-label">Models</div>
-  <div id="model-checkboxes"></div>
-  <button class="filter-btn" onclick="selectAllModels()">All</button>
-  <button class="filter-btn" onclick="clearAllModels()">None</button>
+  <!-- Hidden unless the data holds more than one Claude account -->
+  <div class="filter-group" id="account-filter" hidden>
+    <label class="filter-label" for="account-select">Account</label>
+    <div class="range-select">
+      <select id="account-select" onchange="setAccount(this.value)"></select>
+    </div>
+  </div>
+  <div class="filter-group">
+    <div class="filter-label">Models</div>
+    <div class="model-select" id="model-select">
+      <button class="model-trigger" id="model-trigger" aria-haspopup="true" aria-expanded="false" onclick="toggleModelPanel(event)">
+        <span id="model-trigger-label">All models</span>
+        <span class="model-caret">&#9662;</span>
+      </button>
+      <div class="model-panel" id="model-panel" hidden>
+        <div class="model-panel-actions">
+          <button class="filter-btn" onclick="selectAllModels()">All</button>
+          <button class="filter-btn" onclick="clearAllModels()">None</button>
+        </div>
+        <div id="model-checkboxes"></div>
+      </div>
+    </div>
+  </div>
+  <div class="filter-group tool-filter" id="tool-filter" hidden>
+    <label class="filter-label" for="tool-select">Tool</label>
+    <div class="range-select">
+      <select id="tool-select" onchange="setTool(this.value)">
+        <option value="all">All</option>
+        <option value="claude">Claude Code</option>
+        <option value="codex">Codex</option>
+      </select>
+    </div>
+  </div>
   <div class="filter-sep"></div>
-  <div class="filter-label">Range</div>
-  <div class="range-group" id="range-buttons">
-    <button class="range-btn" data-range="today" onclick="setRange('today')">Today</button>
-    <button class="range-btn" data-range="week" onclick="setRange('week')">This Week</button>
-    <button class="range-btn" data-range="month" onclick="setRange('month')">This Month</button>
-    <button class="range-btn" data-range="prev-month" onclick="setRange('prev-month')">Prev Month</button>
-    <button class="range-btn" data-range="7d"  onclick="setRange('7d')">7d</button>
-    <button class="range-btn" data-range="30d" onclick="setRange('30d')">30d</button>
-    <button class="range-btn" data-range="90d" onclick="setRange('90d')">90d</button>
-    <button class="range-btn" data-range="all" onclick="setRange('all')">All</button>
+  <div class="filter-group date-filter">
+    <label class="filter-label" for="range-select">Range</label>
+    <div class="range-select">
+      <select id="range-select" aria-label="Date range" onchange="setRange(this.value)">
+        <option value="today">Today</option>
+        <option value="week">This Week</option>
+        <option value="month">This Month</option>
+        <option value="prev-month">Previous Month</option>
+        <option value="7d">Last 7 Days</option>
+        <option value="30d">Last 30 Days</option>
+        <option value="90d">Last 90 Days</option>
+        <option value="all">All Time</option>
+      </select>
+    </div>
   </div>
 </div>
+
+<nav id="jump-bar" aria-label="Jump to section">
+  <button class="jump-link" data-target="stats-row">Overview</button>
+  <div class="jump-menu">
+    <button type="button" class="jump-trigger" aria-haspopup="true" aria-expanded="false">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="M8 17v-4"/><path d="M13 17V8"/><path d="M18 17v-7"/></svg>
+      Graphs <span class="jump-caret">&#9662;</span>
+    </button>
+    <div class="jump-panel">
+      <button class="jump-link" data-target="sec-daily">Daily</button>
+      <button class="jump-link" data-target="sec-cache">Cache</button>
+      <button class="jump-link" data-target="sec-hourly">Distribution</button>
+      <button class="jump-link" data-target="sec-models">By Model</button>
+      <button class="jump-link" data-target="sec-projects">Top Projects</button>
+      <button class="jump-link" data-target="sec-subagents">Subagents</button>
+    </div>
+  </div>
+  <div class="jump-menu jump-menu-end">
+    <button type="button" class="jump-trigger" aria-haspopup="true" aria-expanded="false">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18"/><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/><path d="M3 15h18"/></svg>
+      Tables <span class="jump-caret">&#9662;</span>
+    </button>
+    <div class="jump-panel">
+      <button class="jump-link" data-target="sec-cost-model">Cost by Model</button>
+      <button class="jump-link" data-target="sec-dispatches">Dispatches</button>
+      <button class="jump-link" data-target="sec-sessions">Sessions</button>
+      <button class="jump-link" data-target="sec-invoices">Invoices &amp; Plan</button>
+      <button class="jump-link" data-target="sec-budget">Budget vs Usage</button>
+      <button class="jump-link" data-target="sec-cost-group">Cost by Group</button>
+      <button class="jump-link" data-target="sec-cost-project">Cost by Project</button>
+      <button class="jump-link" data-target="sec-cost-branch">Cost by Project &amp; Branch</button>
+    </div>
+  </div>
+</nav>
 
 <div class="container">
   <div class="stats-row" id="stats-row"></div>
   <div class="charts-grid">
-    <div class="chart-card wide">
-      <h2 id="daily-chart-title">Daily Token Usage</h2>
+    <div class="chart-card" id="sec-daily" data-card="daily">
+      <h2><span class="card-caret">&#9656;</span><span id="daily-chart-title">Daily Token Usage</span></h2>
       <div class="chart-wrap tall"><canvas id="chart-daily"></canvas></div>
     </div>
-    <div class="chart-card wide">
+    <div class="chart-card" id="sec-cache" data-card="cache">
+      <h2><span class="card-caret">&#9656;</span>Cache Hit Rate</h2>
+      <dl class="cache-summary">
+        <div><dt>Range hit rate</dt><dd id="cache-range-hit-rate">—</dd></div>
+        <div><dt>Cache writes / Est. Cost</dt><dd id="cache-write-share">—</dd></div>
+      </dl>
+      <div class="chart-wrap" id="cache-chart-wrap" hidden>
+        <canvas id="chart-cache" role="img" aria-label="Daily cache hit rate in percent"></canvas>
+      </div>
+      <p class="source-note" id="cache-source-note" hidden>1-hour cache write data is specific to Claude Code.</p>
+    </div>
+    <div class="chart-card wide" id="sec-hourly" data-card="hourly">
       <div class="chart-header">
-        <h2 id="hourly-chart-title">Average Hourly Distribution</h2>
+        <h2><span class="card-caret">&#9656;</span><span id="hourly-chart-title">Average Hourly Distribution</span></h2>
         <div class="chart-header-right">
-          <span class="peak-legend" title="Mon–Fri 05:00–11:00 PT — Anthropic peak-hour throttling window"><span class="peak-swatch"></span>Peak hours (PT)</span>
+          <span class="peak-legend" id="peak-legend" title="Mon–Fri 05:00–11:00 PT — Anthropic peak-hour throttling window"><span class="peak-swatch"></span><span>Peak hours (PT)<span id="peak-legend-scope" hidden> · Claude Code only</span></span></span>
+          <span class="source-note" id="peak-source-note" hidden>Anthropic peak hours apply to Claude Code only.</span>
           <span class="chart-day-count" id="hourly-day-count"></span>
           <div class="tz-group">
             <button class="tz-btn" data-tz="local" onclick="setHourlyTZ('local')">Local</button>
@@ -512,17 +828,22 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       </div>
       <div class="chart-wrap"><canvas id="chart-hourly"></canvas></div>
     </div>
-    <div class="chart-card">
-      <h2>By Model</h2>
+    <div class="chart-card" id="sec-models" data-card="model-chart">
+      <h2><span class="card-caret">&#9656;</span>By Model</h2>
       <div class="chart-wrap"><canvas id="chart-model"></canvas></div>
     </div>
-    <div class="chart-card">
-      <h2>Top Projects by Tokens</h2>
+    <div class="chart-card" id="sec-projects" data-card="project-chart">
+      <h2><span class="card-caret">&#9656;</span>Top Projects by Tokens</h2>
       <div class="chart-wrap"><canvas id="chart-project"></canvas></div>
     </div>
+    <div class="chart-card wide" id="sec-subagents" data-card="subagent-chart">
+      <h2><span class="card-caret">&#9656;</span><span id="subagent-chart-title">Subagent Tokens by Type</span></h2>
+      <div class="chart-wrap" id="subagent-chart-wrap"><canvas id="chart-subagent"></canvas></div>
+      <p class="source-note" id="subagent-source-note" hidden>Subagent usage is available for Claude Code.</p>
+    </div>
   </div>
-  <div class="table-card">
-    <div class="section-title">Cost by Model</div>
+  <div class="table-card" id="sec-cost-model" data-card="cost-by-model">
+    <div class="section-title"><span class="card-caret">&#9656;</span>Cost by Model</div>
     <table>
       <thead><tr>
         <th>Model</th>
@@ -537,12 +858,26 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </table>
     <div class="table-foot" id="model-cost-foot"></div>
   </div>
-  <div class="table-card">
-    <div class="section-header"><div class="section-title">Recent Sessions</div><button class="export-btn" onclick="exportSessionsCSV()" title="Export all filtered sessions to CSV">&#x2913; CSV</button></div>
+  <div class="table-card" id="sec-dispatches" data-card="dispatches">
+    <div class="section-header"><div class="section-title"><span class="card-caret">&#9656;</span>Top Subagent Dispatches <span class="info-icon" tabindex="0" role="img" aria-label="About this table" title="Ranked by total tokens. &quot;unknown&quot; means the parent dispatch record wasn't found."><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg></span></div><button class="export-btn" onclick="exportDispatchesCSV()" title="Export all filtered subagent dispatches to CSV">&#x2913; CSV</button></div>
+    <table>
+      <thead><tr>
+        <th>Type</th><th>Started</th><th>Model</th><th>Turns</th><th>Tool Uses</th>
+        <th>Duration</th><th>Input</th><th>Output</th><th>Cache Read</th><th>Tokens</th><th>Est. Cost</th>
+      </tr></thead>
+      <tbody id="dispatches-body"></tbody>
+    </table>
+    <div class="table-foot" id="dispatches-foot"></div>
+    <p class="source-note" id="dispatch-source-note" hidden>Subagent dispatches are available for Claude Code.</p>
+  </div>
+  <div class="table-card" id="sec-sessions" data-card="sessions">
+    <div class="section-header"><div class="section-title"><span class="card-caret">&#9656;</span>Recent Sessions</div><button class="export-btn" onclick="exportSessionsCSV()" title="Export all filtered sessions to CSV">&#x2913; CSV</button></div>
     <table>
       <thead><tr>
         <th>Session</th>
+        <th class="tool-column" hidden>Tool</th>
         <th>Project</th>
+        <th>Title</th>
         <th class="sortable" onclick="setSessionSort('last')">Last Active <span class="sort-icon" id="sort-icon-last"></span></th>
         <th class="sortable" onclick="setSessionSort('duration_min')">Duration <span class="sort-icon" id="sort-icon-duration_min"></span></th>
         <th>Model</th>
@@ -555,54 +890,54 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </table>
     <div class="table-foot" id="sessions-foot"></div>
   </div>
-  <div class="table-card">
+  <div class="table-card" id="sec-invoices" data-card="invoices">
     <div class="section-header">
-      <div class="section-title">Anthropic Invoices</div>
+      <div class="section-title"><span class="card-caret">&#9656;</span>Anthropic Invoices <span class="info-icon" tabindex="0" role="img" aria-label="About Real Cost" title="Real Cost scales the API-price estimate to what you actually paid: per month, invoices (or your plan's fee) divided by that month's Claude Code estimate. Codex usage is never included. Stored only in this browser."><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg></span></div>
       <div style="display:flex; gap:6px; align-items:center;">
-        <span id="plan-chip" class="export-btn" onclick="openPlanEditor(false)" title="Change plan" style="cursor:pointer;">Plan: not set</span>
+        <button id="plan-chip" class="export-btn" onclick="openPlanEditor()" title="Change plan">Plan: not set</button>
         <button class="export-btn" onclick="openInvoiceEditor()" title="Add an invoice from claude.com">+ Add Invoice</button>
       </div>
     </div>
     <div id="invoice-empty" class="group-empty">No invoices or plan yet. Pick a plan or add invoices to compute Real Cost.</div>
     <div id="invoice-list" class="invoice-list"></div>
   </div>
-  <div class="table-card">
+  <div class="table-card" id="sec-budget" data-card="budget">
     <div class="section-header">
-      <div class="section-title">Budget vs Usage</div>
+      <div class="section-title"><span class="card-caret">&#9656;</span>Budget vs Usage</div>
       <div style="display:flex; gap:6px; align-items:center;">
-        <span style="font-size:11px; color:var(--muted);">Budget</span>
-        <input id="budget-weekly-input" type="number" min="0" step="100000" style="width:110px; background:var(--raised); border:1px solid var(--border); color:var(--text); padding:3px 8px; border-radius:5px; font-size:11px;" placeholder="weekly" oninput="setBudget('weekly', this.value)" />
-        <input id="budget-monthly-input" type="number" min="0" step="100000" style="width:110px; background:var(--raised); border:1px solid var(--border); color:var(--text); padding:3px 8px; border-radius:5px; font-size:11px;" placeholder="monthly" oninput="setBudget('monthly', this.value)" />
+        <span style="font-size:11px; color:var(--detail);">Budget</span>
+        <input id="budget-weekly-input" class="budget-input" type="number" min="0" step="100000" placeholder="weekly" oninput="setBudget('weekly', this.value)" />
+        <input id="budget-monthly-input" class="budget-input" type="number" min="0" step="100000" placeholder="monthly" oninput="setBudget('monthly', this.value)" />
         <button id="budget-tab-week"  class="export-btn" onclick="setBudgetView('week')">Week</button>
         <button id="budget-tab-month" class="export-btn" onclick="setBudgetView('month')">Month</button>
       </div>
     </div>
     <div id="budget-empty" class="group-empty">Pick a plan or enter a budget to see how many tokens go unused each period.</div>
-    <div style="font-size:11px; color:var(--muted); margin-bottom:10px;">
-      Plan defaults are <strong>rough guesses</strong> (Anthropic doesn't publish per-week token caps) &mdash; type your own number to override.
-      "Used" counts input + output + cache writes; cache <em>reads</em> are excluded (they dominate and don't reflect plan metering).
+    <div class="budget-note">
+      Plan defaults are <strong>rough guesses</strong> (Anthropic doesn't publish per-week token caps); type your own number to override.
+      "Used" counts Claude Code input + output + cache writes; cache <em>reads</em> are excluded (they dominate and don't reflect plan metering).
     </div>
-    <table id="budget-table" style="display:none;">
+    <table id="budget-table" hidden>
       <thead><tr>
         <th id="budget-period-head">Week</th>
         <th>Used</th>
         <th>Budget</th>
-        <th>Wasted</th>
-        <th title="Wasted tokens valued at Opus output rate ($25/MTok)">Wasted @ Opus</th>
+        <th>Unused</th>
+        <th title="Unused tokens valued at the Opus 4.x output rate ($25/MTok)">Unused @ Opus</th>
       </tr></thead>
       <tbody id="budget-body"></tbody>
     </table>
   </div>
-  <div class="table-card">
+  <div class="table-card" id="sec-cost-group" data-card="cost-by-group">
     <div class="section-header">
-      <div class="section-title">Cost by Group</div>
+      <div class="section-title"><span class="card-caret">&#9656;</span>Cost by Group</div>
       <div style="display:flex; gap:6px;">
         <button class="export-btn" onclick="openGroupEditor(null)" title="Create a new group">+ New Group</button>
         <button class="export-btn" onclick="exportGroupsCSV()" title="Export groups to CSV">&#x2913; CSV</button>
       </div>
     </div>
     <div id="group-cost-empty" class="group-empty">No groups yet. Click <strong>+ New Group</strong> to bundle projects.</div>
-    <table id="group-cost-table" style="display:none;">
+    <table id="group-cost-table" hidden>
       <thead><tr>
         <th>Group</th>
         <th>Projects</th>
@@ -617,11 +952,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <tbody id="group-cost-body"></tbody>
     </table>
   </div>
-  <div class="table-card">
-    <div class="section-header"><div class="section-title">Cost by Project</div><button class="export-btn" onclick="exportProjectsCSV()" title="Export all projects to CSV">&#x2913; CSV</button></div>
+  <div class="table-card" id="sec-cost-project" data-card="cost-by-project">
+    <div class="section-header"><div class="section-title"><span class="card-caret">&#9656;</span>Cost by Project</div><button class="export-btn" onclick="exportProjectsCSV()" title="Export all projects to CSV">&#x2913; CSV</button></div>
     <table>
       <thead><tr>
         <th>Project</th>
+        <th class="tool-column" hidden>Tool</th>
         <th class="sortable" onclick="setProjectSort('sessions')">Sessions <span class="sort-icon" id="psort-sessions"></span></th>
         <th class="sortable" onclick="setProjectSort('turns')">Turns <span class="sort-icon" id="psort-turns"></span></th>
         <th class="sortable" onclick="setProjectSort('input')">Input <span class="sort-icon" id="psort-input"></span></th>
@@ -633,11 +969,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </table>
     <div class="table-foot" id="project-cost-foot"></div>
   </div>
-  <div class="table-card">
-    <div class="section-header"><div class="section-title">Cost by Project &amp; Branch</div><button class="export-btn" onclick="exportProjectBranchCSV()" title="Export project+branch breakdown to CSV">&#x2913; CSV</button></div>
+  <div class="table-card" id="sec-cost-branch" data-card="cost-by-branch">
+    <div class="section-header"><div class="section-title"><span class="card-caret">&#9656;</span>Cost by Project &amp; Branch</div><button class="export-btn" onclick="exportProjectBranchCSV()" title="Export project+branch breakdown to CSV">&#x2913; CSV</button></div>
     <table>
       <thead><tr>
         <th>Project</th>
+        <th class="tool-column" hidden>Tool</th>
         <th>Branch</th>
         <th class="sortable" onclick="setProjectBranchSort('sessions')">Sessions <span class="sort-icon" id="pbsort-sessions"></span></th>
         <th class="sortable" onclick="setProjectBranchSort('turns')">Turns <span class="sort-icon" id="pbsort-turns"></span></th>
@@ -653,14 +990,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
 <footer>
   <div class="footer-content">
-    <p>Cost estimates based on Anthropic API pricing (<a href="https://claude.com/pricing#api" target="_blank">claude.com/pricing#api</a>) as of May 2026. Only models containing <em>fable</em>, <em>opus</em>, <em>sonnet</em>, or <em>haiku</em> in the name are included in cost calculations. Actual costs for Max/Pro subscribers differ from API pricing.</p>
+    <p class="pricing-note">Estimates use December 2026 <a href="https://claude.com/pricing#api" target="_blank">Anthropic</a> and <a href="https://developers.openai.com/api/docs/pricing" target="_blank">OpenAI</a> API prices for models with known rates. The estimates show what API usage would cost. Subscription charges for Claude or ChatGPT follow your plan.</p>
     <p>
-      GitHub: <a href="https://github.com/phuryn/claude-usage" target="_blank">https://github.com/phuryn/claude-usage</a>
+      GitHub: <a href="https://github.com/PhilippSolay/claude-usage" target="_blank">https://github.com/PhilippSolay/claude-usage</a>
+      (fork of <a href="https://github.com/phuryn/claude-usage" target="_blank">phuryn/claude-usage</a>)
       &nbsp;&middot;&nbsp;
       Created by: <a href="https://www.productcompass.pm" target="_blank">The Product Compass Newsletter</a>
       &nbsp;&middot;&nbsp;
       License: MIT
     </p>
+    <p id="footer-meta"></p>
   </div>
 </footer>
 
@@ -671,8 +1010,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <button class="modal-close" onclick="closePlanEditor()" aria-label="Close">&times;</button>
     </div>
     <div class="modal-body">
-      <div style="color:var(--muted); font-size:13px; margin-bottom:12px;">
-        Pick your plan and every month with usage will get a baseline cost of that plan's monthly fee. Manual invoices, when added, always override the plan for that month.
+      <div style="color:var(--detail); font-size:13px; margin-bottom:12px;">
+        Pick your plan and every month with Claude Code usage gets a baseline cost of that plan's monthly fee. Manual invoices, when added, always override the plan for that month.
       </div>
       <div style="display:flex; flex-direction:column; gap:6px;">
         <button class="modal-btn" style="text-align:left;" onclick="setPlan('pro')">Pro &mdash; $20 / month</button>
@@ -712,7 +1051,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </div>
     <div class="modal-body">
       <label class="field-label" for="group-name-input">Group name</label>
-      <input id="group-name-input" type="text" placeholder="e.g. TrueSelf" maxlength="60" />
+      <input id="group-name-input" type="text" placeholder="e.g. Client work" maxlength="60" />
       <label class="field-label" style="margin-top:14px;">Projects</label>
       <div id="modal-projects" class="modal-projects"></div>
       <div id="group-modal-error" class="modal-error"></div>
@@ -727,16 +1066,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <script>
 // ── Helpers ────────────────────────────────────────────────────────────────
 function esc(s) {
-  const d = document.createElement('div');
-  d.textContent = String(s);
-  return d.innerHTML;
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
 // ── State ──────────────────────────────────────────────────────────────────
 let rawData = null;
 let selectedModels = new Set();
+let selectedTool = 'all';
+const TOOL_LABELS = { claude: 'Claude Code', codex: 'Codex' };
+let allModelsList = [];
 let selectedRange = '30d';
-// '' = combined (every account, including sessions the scanner couldn't attribute)
+// '' = combined (every account, plus rows the scanner couldn't attribute and all Codex rows)
 let selectedAccount = '';
 let charts = {};
 let sessionSortCol = 'last';
@@ -750,179 +1091,309 @@ let lastFilteredSessions = [];
 let lastByModel = [];
 let lastByProject = [];
 let lastByProjectBranch = [];
+let lastFilteredDispatches = [];
 let lastByGroup = [];
 let sessionSortDir = 'desc';
 
-// ── Project groups (localStorage-backed) ──────────────────────────────────
-const GROUPS_LS_KEY = 'cu_project_groups_v1';
-let projectGroups = loadGroups();
-let editingGroupId = null;
+// Tables reveal rows in steps: 10 -> 25 -> 50, capped at 50 because rendering
+// more than that visibly hurts performance. Past 50 the footer offers a
+// "Download CSV to see more" link instead of another in-table step, plus a
+// Show less button that resets straight back to 10. Limits persist across
+// re-renders so sorting/filtering keeps the user's chosen depth (visible rows
+// always reflect the active sort).
+const TABLE_STEPS = [10, 25, 50];
+const TABLE_MAX = TABLE_STEPS[TABLE_STEPS.length - 1];  // hard cap on in-table rows
+// Don't paginate a table that barely exceeds the first step — paging away one or
+// two rows just to show a "Show more" button is more annoying than helpful. Below
+// this many rows a table always renders in full (no toggle).
+const PAGINATE_THRESHOLD = 12;
+function nextTableLimit(current, total) {
+  for (const s of TABLE_STEPS) {
+    if (s > current && s < total) return s;
+  }
+  return Math.min(total, TABLE_MAX);  // reveal everything, but never past the cap
+}
+// Rows to actually show: everything when the table is small enough to skip
+// paging, otherwise the user's current step.
+function shownCount(limit, total) {
+  return total <= PAGINATE_THRESHOLD ? total : limit;
+}
+let modelLimit = TABLE_STEPS[0];
+let sessionsLimit = TABLE_STEPS[0];
+let projectLimit = TABLE_STEPS[0];
+let branchLimit = TABLE_STEPS[0];
+let dispatchesLimit = TABLE_STEPS[0];
+let hourlyTZ = 'local';  // 'local' or 'utc'
 
-function loadGroups() {
-  try {
-    const raw = localStorage.getItem(GROUPS_LS_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(g => g && typeof g.name === 'string' && Array.isArray(g.projects));
-  } catch (e) { return []; }
+// ── Peak-hour config ───────────────────────────────────────────────────────
+// Anthropic throttles Mon–Fri 05:00–11:00 PT. We approximate as fixed UTC hours
+// 12–17 (matches PDT; during PST the window shifts by 1h — accepted simplification).
+const PEAK_HOURS_UTC = new Set([12, 13, 14, 15, 16, 17]);
+
+function isPeakHour(displayHour, tzMode) {
+  if (tzMode === 'utc') return PEAK_HOURS_UTC.has(displayHour);
+  const offsetMinutes = rawData?.server_utc_offset_minutes;
+  if (!Number.isFinite(offsetMinutes)) return false;
+  const offsetHours = Math.round(offsetMinutes / 60);
+  return PEAK_HOURS_UTC.has(((displayHour - offsetHours) % 24 + 24) % 24);
 }
-function saveGroups() {
-  try { localStorage.setItem(GROUPS_LS_KEY, JSON.stringify(projectGroups)); } catch (e) {}
+
+function formatHourLabel(h) {
+  return String(h).padStart(2, '0') + ':00';
 }
-function genGroupId() {
-  return 'g_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+
+function tzDisplayName(tzMode) {
+  return tzMode === 'utc' ? 'UTC' : 'Server local';
 }
-function projectToGroupMap(excludeId) {
-  const m = {};
-  for (const g of projectGroups) {
-    if (g.id === excludeId) continue;
-    for (const p of g.projects) m[p] = g;
-  }
-  return m;
-}
-function allKnownProjects() {
-  if (!rawData || !rawData.sessions_all) return [];
-  const set = new Set();
-  for (const s of rawData.sessions_all) set.add(s.project);
-  return Array.from(set).sort((a, b) => a.localeCompare(b));
-}
-// ── Budget vs Usage (localStorage-backed) ────────────────────────────────
-const BUDGET_LS_KEY = 'cu_budget_v1';
-// ROUGH GUESSES — Anthropic does not publish per-week token caps for Claude
-// Code plans; limits are enforced as rolling usage windows, not token counts.
-// These are placeholders scaled 1x/5x/20x. Override with your own number.
-const DEFAULT_WEEKLY_BUDGET_TOKENS = {
-  pro:   10_000_000,
-  max5:  50_000_000,
-  max20: 200_000_000,
+
+// ── Pricing (Anthropic API, December 2026) ─────────────────────────────────
+const PRICING = {
+  // Anthropic API prices per million tokens, from
+  // https://platform.claude.com/docs/en/about-claude/pricing (checked 2026-12-01).
+  // Keep in sync with cli.py PRICING (a parity test checks all four prices).
+  // cache_write is the 5-minute-TTL write (1.25x input); 1-hour-TTL writes are
+  // billed at 2x input, see calcCost. Haiku 5.5 is its up-to-100K-token price:
+  // prompts over 100K cost 5x, which per-day rows can't tell apart.
+  'claude-fable-5-2':  { input:  8.00, output: 40.00, cache_write:  10.00, cache_read: 0.20 },
+  'claude-mythos-5-2': { input:  8.00, output: 40.00, cache_write:  10.00, cache_read: 0.20 },
+  'claude-fable-5-1':  { input: 10.00, output: 50.00, cache_write:  12.50, cache_read: 0.25 },
+  'claude-mythos-5-1': { input: 10.00, output: 50.00, cache_write:  12.50, cache_read: 0.25 },
+  'claude-fable-5':    { input: 10.00, output: 50.00, cache_write:  12.50, cache_read: 1.00 },
+  'claude-mythos-5':   { input: 10.00, output: 50.00, cache_write:  12.50, cache_read: 1.00 },
+  'claude-opus-5-5':   { input:  4.00, output: 20.00, cache_write:   5.00, cache_read: 0.20 },
+  'claude-opus-5':     { input:  5.00, output: 25.00, cache_write:   6.25, cache_read: 0.50 },
+  'claude-opus-4-8':   { input:  5.00, output: 25.00, cache_write:   6.25, cache_read: 0.50 },
+  'claude-opus-4-7':   { input:  5.00, output: 25.00, cache_write:   6.25, cache_read: 0.50 },
+  'claude-opus-4-6':   { input:  5.00, output: 25.00, cache_write:   6.25, cache_read: 0.50 },
+  'claude-opus-4-5':   { input:  5.00, output: 25.00, cache_write:   6.25, cache_read: 0.50 },
+  'claude-sonnet-5-5': { input:  2.00, output: 10.00, cache_write:   2.50, cache_read: 0.10 },
+  'claude-sonnet-5':   { input:  2.00, output: 10.00, cache_write:   2.50, cache_read: 0.20 },
+  'claude-sonnet-4-7': { input:  3.00, output: 15.00, cache_write:   3.75, cache_read: 0.30 },
+  'claude-sonnet-4-6': { input:  3.00, output: 15.00, cache_write:   3.75, cache_read: 0.30 },
+  'claude-sonnet-4-5': { input:  3.00, output: 15.00, cache_write:   3.75, cache_read: 0.30 },
+  'claude-haiku-5-5':  { input:  0.10, output:  0.50, cache_write:  0.125, cache_read: 0.01 },
+  'claude-haiku-4-7':  { input:  1.00, output:  5.00, cache_write:   1.25, cache_read: 0.10 },
+  'claude-haiku-4-6':  { input:  1.00, output:  5.00, cache_write:   1.25, cache_read: 0.10 },
+  'claude-haiku-4-5':  { input:  1.00, output:  5.00, cache_write:   1.25, cache_read: 0.10 },
 };
-const OPUS_OUTPUT_RATE_PER_MTOK = 25.0;
-let budgetOverrides = loadBudget();
-let budgetView = 'week';
-const WEEKS_SHOWN = 8;
-const MONTHS_SHOWN = 6;
-function loadBudget() {
-  try {
-    const raw = localStorage.getItem(BUDGET_LS_KEY);
-    return raw ? JSON.parse(raw) : {};
-  } catch(e) { return {}; }
+
+// OpenAI Standard API prices per million tokens, short then long, from
+// https://developers.openai.com/api/docs/pricing (checked 2026-12-01).
+// Historical presets also use https://developers.openai.com/api/docs/models/
+// model pages. Daybreak Blue and Red use their documented default snapshots,
+// gpt-5.6-sol and gpt-5.6-cyber, respectively.
+// Reasoning is included in output. Writes use 30-minute pricing because rollouts
+// omit TTL (no writes observed in the sampled responses). Long rates apply to
+// the whole request above 272,000 input tokens, including cache.
+const OPENAI_PRICING = {
+  'gpt-6.2-astra': [
+    { input: 8, cache_read: 0.4, output: 40, cache_write: 10, cache_write_12h: 20 },
+    { input: 16, cache_read: 0.8, output: 60, cache_write: 20, cache_write_12h: 40 },
+  ],
+  'gpt-6.2-sol': [
+    { input: 2, cache_read: 0.1, output: 10, cache_write: 2.5, cache_write_12h: 5 },
+    { input: 4, cache_read: 0.2, output: 15, cache_write: 5, cache_write_12h: 10 },
+  ],
+  'gpt-6.1-sol': [
+    { input: 2, cache_read: 0.1, output: 10, cache_write: 2.5, cache_write_12h: 5 },
+    { input: 4, cache_read: 0.2, output: 15, cache_write: 5, cache_write_12h: 10 },
+  ],
+  'gpt-6.1-terra': [
+    { input: 1, cache_read: 0.05, output: 5, cache_write: 1.25, cache_write_12h: 2.5 },
+    { input: 2, cache_read: 0.1, output: 7.5, cache_write: 2.5, cache_write_12h: 5 },
+  ],
+  'gpt-6-astra': [
+    { input: 10, cache_read: 1, output: 50, cache_write: 12.5, cache_write_12h: 25 },
+    { input: 20, cache_read: 2, output: 75, cache_write: 25, cache_write_12h: 50 },
+  ],
+  'gpt-6-sol': [
+    { input: 2, cache_read: 0.2, output: 10, cache_write: 2.5, cache_write_12h: 5 },
+    { input: 4, cache_read: 0.4, output: 15, cache_write: 5, cache_write_12h: 10 },
+  ],
+  'gpt-6-luna': [
+    { input: 0.1, cache_read: 0.01, output: 0.5, cache_write: 0.125, cache_write_12h: 0.25 },
+    { input: 0.2, cache_read: 0.02, output: 0.75, cache_write: 0.25, cache_write_12h: 0.5 },
+  ],
+  'gpt-5.6-sol': [
+    { input: 4, cache_read: 0.4, output: 20, cache_write: 5, cache_write_12h: 10 },
+    { input: 8, cache_read: 0.8, output: 30, cache_write: 10, cache_write_12h: 20 },
+  ],
+  'gpt-daybreak-blue-latest': [
+    { input: 4, cache_read: 0.4, output: 20, cache_write: 5, cache_write_12h: 10 },
+    { input: 8, cache_read: 0.8, output: 30, cache_write: 10, cache_write_12h: 20 },
+  ],
+  'gpt-daybreak-red-latest': [
+    { input: 12.5, cache_read: 1.25, output: 75, cache_write: 15.625, cache_write_12h: 31.25 },
+  ],
+  'gpt-5.6-terra': [
+    { input: 2, cache_read: 0.2, output: 12, cache_write: 2.5, cache_write_12h: 5 },
+    { input: 4, cache_read: 0.4, output: 18, cache_write: 5, cache_write_12h: 10 },
+  ],
+  'gpt-5.6-luna': [
+    { input: 0.2, cache_read: 0.02, output: 1.2, cache_write: 0.25, cache_write_12h: 0.5 },
+    { input: 0.4, cache_read: 0.04, output: 1.8, cache_write: 0.5, cache_write_12h: 1 },
+  ],
+  'gpt-5.5': [
+    { input: 5, cache_read: 0.5, output: 30, cache_write: 0 },
+    { input: 10, cache_read: 1, output: 45, cache_write: 0 },
+  ],
+  'gpt-5.4': [
+    { input: 2.5, cache_read: 0.25, output: 15, cache_write: 0 },
+    { input: 5, cache_read: 0.5, output: 22.5, cache_write: 0 },
+  ],
+  'gpt-5.4-mini': [{ input: 0.75, cache_read: 0.075, output: 4.5, cache_write: 0 }],
+  'gpt-5.4-nano': [{ input: 0.2, cache_read: 0.02, output: 1.25, cache_write: 0 }],
+  'gpt-5.3-codex': [{ input: 1.75, cache_read: 0.175, output: 14, cache_write: 0 }],
+  'gpt-5.2-codex': [{ input: 1.75, cache_read: 0.175, output: 14, cache_write: 0 }],
+  'gpt-5.2': [{ input: 1.75, cache_read: 0.175, output: 14, cache_write: 0 }],
+  'gpt-5.1-codex': [{ input: 1.25, cache_read: 0.125, output: 10, cache_write: 0 }],
+  'gpt-5.1-codex-max': [{ input: 1.25, cache_read: 0.125, output: 10, cache_write: 0 }],
+  'gpt-5.1-codex-mini': [{ input: 0.25, cache_read: 0.025, output: 2, cache_write: 0 }],
+  'gpt-5.1': [{ input: 1.25, cache_read: 0.125, output: 10, cache_write: 0 }],
+  'gpt-5-codex': [{ input: 1.25, cache_read: 0.125, output: 10, cache_write: 0 }],
+  'gpt-5': [{ input: 1.25, cache_read: 0.125, output: 10, cache_write: 0 }],
+  'gpt-5-mini': [{ input: 0.25, cache_read: 0.025, output: 2, cache_write: 0 }],
+  'gpt-5-nano': [{ input: 0.05, cache_read: 0.005, output: 0.4, cache_write: 0 }],
+  'gpt-4.1': [{ input: 2, cache_read: 0.5, output: 8, cache_write: 0 }],
+  'codex-mini-latest': [{ input: 1.5, cache_read: 0.375, output: 6, cache_write: 0 }],
+  'o3': [{ input: 2, cache_read: 0.5, output: 8, cache_write: 0 }],
+  'o4-mini': [{ input: 1.1, cache_read: 0.275, output: 4.4, cache_write: 0 }],
+};
+
+function isBillable(model, source) {
+  return getPricing(model, false, source) !== null;
 }
-function saveBudget() {
-  try { localStorage.setItem(BUDGET_LS_KEY, JSON.stringify(budgetOverrides)); } catch(e) {}
-}
-function weeklyBudget() {
-  if (budgetOverrides.weekly && budgetOverrides.weekly > 0) return budgetOverrides.weekly;
-  if (currentPlan) return DEFAULT_WEEKLY_BUDGET_TOKENS[currentPlan] || 0;
-  return 0;
-}
-function monthlyBudget() {
-  if (budgetOverrides.monthly && budgetOverrides.monthly > 0) return budgetOverrides.monthly;
-  const w = weeklyBudget();
-  return w > 0 ? Math.round(w * 4.345) : 0;
-}
-function setBudget(kind, value) {
-  const n = parseFloat(value);
-  if (isFinite(n) && n > 0) budgetOverrides[kind] = Math.round(n);
-  else delete budgetOverrides[kind];
-  saveBudget();
-  renderBudgetTable();
-}
-function setBudgetView(v) {
-  budgetView = v;
-  document.getElementById('budget-tab-week').classList.toggle('active', v === 'week');
-  document.getElementById('budget-tab-month').classList.toggle('active', v === 'month');
-  document.getElementById('budget-period-head').textContent = v === 'week' ? 'Week' : 'Month';
-  renderBudgetTable();
-}
-function isoWeekKey(dateStr) {
-  const d = new Date(Date.UTC(+dateStr.slice(0,4), +dateStr.slice(5,7)-1, +dateStr.slice(8,10)));
-  const dayNum = (d.getUTCDay() + 6) % 7;
-  d.setUTCDate(d.getUTCDate() - dayNum + 3);
-  const firstThursday = new Date(Date.UTC(d.getUTCFullYear(), 0, 4));
-  const firstThursdayDayNum = (firstThursday.getUTCDay() + 6) % 7;
-  firstThursday.setUTCDate(firstThursday.getUTCDate() - firstThursdayDayNum + 3);
-  const week = 1 + Math.round((d - firstThursday) / (7 * 86400000));
-  return d.getUTCFullYear() + '-W' + String(week).padStart(2, '0');
-}
-function monthKey(dateStr) { return (dateStr || '').slice(0, 7); }
-function currentPeriodKeys() {
-  const today = new Date();
-  const ymd = today.getUTCFullYear() + '-' + String(today.getUTCMonth()+1).padStart(2,'0') + '-' + String(today.getUTCDate()).padStart(2,'0');
-  if (budgetView === 'week') {
-    const keys = [];
-    for (let i = WEEKS_SHOWN - 1; i >= 0; i--) {
-      const d = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - i*7));
-      const s = d.getUTCFullYear() + '-' + String(d.getUTCMonth()+1).padStart(2,'0') + '-' + String(d.getUTCDate()).padStart(2,'0');
-      const k = isoWeekKey(s);
-      if (!keys.includes(k)) keys.push(k);
-    }
-    return keys;
+
+function getPricing(model, longContext = false, source) {
+  if (!model) return null;
+  if (source !== 'claude') {
+    const base = model.replace(/-[0-9]{4}(?:-[0-9]{2}-[0-9]{2}|[0-9]{4})$/, '');
+    const prices = OPENAI_PRICING[model] ?? OPENAI_PRICING[base];
+    if (Array.isArray(prices)) return longContext && prices[1] ? prices[1] : prices[0];
   }
-  const keys = [];
-  for (let i = MONTHS_SHOWN - 1; i >= 0; i--) {
-    const d = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth() - i, 1));
-    keys.push(d.getUTCFullYear() + '-' + String(d.getUTCMonth()+1).padStart(2,'0'));
+  if (source === 'codex' || /(^|[/.:_-])gpt/i.test(model)) return null;
+  if (Object.prototype.hasOwnProperty.call(PRICING, model)) return PRICING[model];
+  // Longest key the id starts with, ending at a boundary: handles date-suffixed
+  // ids, keeps 'claude-sonnet-5-5-...' off the shorter 'claude-sonnet-5' key,
+  // and keeps 'claude-fable-5-20260601' (Fable 5 + date) off 'claude-fable-5-2'.
+  let best = null;
+  for (const key of Object.keys(PRICING)) {
+    if (!model.startsWith(key) || /[a-z0-9]/i.test(model.charAt(key.length))) continue;
+    if (!best || key.length > best.length) best = key;
   }
-  return keys;
+  if (best) return PRICING[best];
+  const m = model.toLowerCase();
+  if (m.includes('fable') || m.includes('mythos')) return PRICING['claude-fable-5'];
+  if (m.includes('opus'))   return PRICING['claude-opus-4-8'];
+  if (m.includes('sonnet')) return PRICING['claude-sonnet-4-6'];
+  if (m.includes('haiku'))  return PRICING['claude-haiku-4-5'];
+  return null;
 }
-function bucketUsage() {
-  // Exclude cache_read: in Claude Code it dominates (each turn re-reads the
-  // whole context from cache), which inflates "usage" far past anything a
-  // plan limit meaningfully meters. Count real work: input + output + cache write.
-  const m = {};
-  if (!rawData || !rawData.sessions_all) return m;
-  const keyFn = budgetView === 'week' ? isoWeekKey : monthKey;
-  for (const s of rawData.sessions_all) {
-    if (!s.last_date || !matchesAccount(s)) continue;
-    const k = keyFn(s.last_date);
-    m[k] = (m[k] || 0) + (s.input||0) + (s.output||0) + (s.cache_creation||0);
+
+// Cache writes bill at 1.25x base input for the 5-minute TTL (p.cache_write)
+// and 2x for the 1-hour TTL. cacheCreation is the total and cacheCreation1h
+// the 1-hour portion, so the remainder is the 5-minute portion. Omitting the
+// last argument bills everything at the 5-minute rate, as before.
+const CACHE_WRITE_1H_MULTIPLIER = 2.0;
+
+function calcCost(model, inp, out, cacheRead, cacheCreation, cacheCreation1h = 0, longContext = false, source) {
+  const p = getPricing(model, longContext, source);
+  if (!p) return 0;
+  let cc1h = Math.max(0, Math.min(cacheCreation1h, cacheCreation));
+  if (cc1h && (source === 'codex' || (source == null && getPricing(model, false, 'codex')))) cc1h = 0;
+  const shortWrites = cacheCreation - cc1h;
+  return (
+    inp       * p.input       / 1e6 +
+    out       * p.output      / 1e6 +
+    cacheRead * p.cache_read  / 1e6 +
+    shortWrites * p.cache_write / 1e6 +
+    cc1h      * p.input * CACHE_WRITE_1H_MULTIPLIER / 1e6
+  );
+}
+
+// Cost of any row the server sends (daily, session, dispatch) or the client
+// aggregates: every one carries cache_creation_1h, so going through here means
+// no call site can forget the 1-hour share and price it at the 5-minute rate.
+function rowCost(r) {
+  return calcCost(r.model, r.input, r.output, r.cache_read, r.cache_creation,
+                  r.cache_creation_1h || 0, r.long_context, r.source);
+}
+
+function cacheWriteCost(r) {
+  return rowCost({ ...r, input: 0, output: 0, cache_read: 0 });
+}
+
+// Prices a session's tokens per turn model (via its by_model breakdown)
+// instead of its single primary model, so sub-agent turns on cheaper models
+// aren't billed at the session's main-model rate. Falls back to rowCost on
+// the session totals for old DBs / an empty breakdown.
+function sessionCost(s) {
+  if (s.by_model && s.by_model.length) {
+    return s.by_model.reduce((sum, m) => sum + rowCost(m), 0);
   }
-  return m;
+  return rowCost(s);
 }
-function renderBudgetTable() {
-  const budget = budgetView === 'week' ? weeklyBudget() : monthlyBudget();
-  const emptyEl = document.getElementById('budget-empty');
-  const tableEl = document.getElementById('budget-table');
-  if (!budget) {
-    emptyEl.style.display = '';
-    tableEl.style.display = 'none';
-    document.getElementById('budget-body').innerHTML = '';
+
+// A session can be billable even when its primary model isn't (e.g. a
+// non-billable main model that dispatched a billable sub-agent), so this
+// checks the whole breakdown rather than just s.model.
+function sessionIsBillable(s) {
+  if (s.by_model && s.by_model.length) {
+    return s.by_model.some(m => isBillable(m.model, m.source));
+  }
+  return isBillable(s.model, s.source);
+}
+
+// ── Account switcher ───────────────────────────────────────────────────────
+// Only shown when the data holds more than one Claude account. Rows the scanner
+// couldn't attribute (and every Codex row) have account '' and appear in
+// Combined only.
+function readURLAccount(allAccounts) {
+  const p = new URLSearchParams(window.location.search).get('account');
+  return allAccounts.some(a => a.account === p) ? p : '';
+}
+
+function buildAccountUI(allAccounts) {
+  const wrap = document.getElementById('account-filter');
+  const sel = document.getElementById('account-select');
+  if (!wrap || !sel) return;
+  if (allAccounts.length < 2) {
+    wrap.hidden = true;
+    selectedAccount = '';
     return;
   }
-  emptyEl.style.display = 'none';
-  tableEl.style.display = '';
-  const buckets = bucketUsage();
-  const keys = currentPeriodKeys();
-  document.getElementById('budget-body').innerHTML = keys.map(k => {
-    const used = buckets[k] || 0;
-    const wasted = Math.max(0, budget - used);
-    const overspent = used > budget;
-    const wastedCost = wasted * OPUS_OUTPUT_RATE_PER_MTOK / 1_000_000;
-    const label = budgetView === 'week' ? k : formatMonthLabel(k);
-    return `<tr>
-      <td>${esc(label)}</td>
-      <td class="num">${fmt(used)}</td>
-      <td class="num">${fmt(budget)}</td>
-      <td class="num">${overspent ? '<span class="wasted-cost hit">over by ' + fmt(used-budget) + '</span>' : fmt(wasted)}</td>
-      <td class="wasted-cost${overspent ? ' hit' : ''}">${overspent ? '&mdash;' : '$' + wastedCost.toFixed(2)}</td>
-    </tr>`;
-  }).join('');
+  // Built with DOM APIs, not string HTML: account names come from local config
+  sel.innerHTML = '';
+  const entries = [{ value: '', label: 'Combined', title: 'All accounts combined' }]
+    .concat(allAccounts.map(a => ({ value: a.account, label: a.label, title: a.account })));
+  for (const e of entries) {
+    const opt = document.createElement('option');
+    opt.value = e.value;
+    opt.textContent = e.label;
+    opt.title = e.title;
+    sel.appendChild(opt);
+  }
+  sel.value = selectedAccount;
+  wrap.hidden = false;
 }
-function formatMonthLabel(ym) {
-  const [y, m] = ym.split('-');
-  const names = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
-  return names[+m - 1] + ' ' + y;
+
+function setAccount(account) {
+  selectedAccount = account;
+  const sel = document.getElementById('account-select');
+  if (sel) sel.value = account;
+  updateURL();
+  renderInvoiceList();
+  applyFilter();
 }
-function refreshBudgetInputs() {
-  const wIn = document.getElementById('budget-weekly-input');
-  const mIn = document.getElementById('budget-monthly-input');
-  if (!wIn || !mIn) return;
-  wIn.placeholder = weeklyBudget() > 0 ? String(weeklyBudget()) : 'weekly';
-  mIn.placeholder = monthlyBudget() > 0 ? String(monthlyBudget()) : 'monthly';
-  wIn.value = budgetOverrides.weekly || '';
-  mIn.value = budgetOverrides.monthly || '';
+
+// Combined shows everything; otherwise the row must match the chosen account
+function matchesAccount(row) {
+  return selectedAccount === '' || (row.account || '') === selectedAccount;
 }
+
+function monthOf(day) { return (day || '').slice(0, 7); }
+// classList is guarded so the script also runs against a minimal DOM stub (tests)
+function toggleClass(id, cls, on) { document.getElementById(id)?.classList?.toggle(cls, on); }
 
 // ── Plan (localStorage-backed) ────────────────────────────────────────────
 const PLAN_LS_KEY = 'cu_plan_v1';
@@ -944,12 +1415,8 @@ function savePlan() {
     else localStorage.removeItem(PLAN_LS_KEY);
   } catch (e) {}
 }
-function openPlanEditor(_initial) {
-  document.getElementById('plan-modal').classList.add('open');
-}
-function closePlanEditor() {
-  document.getElementById('plan-modal').classList.remove('open');
-}
+function openPlanEditor() { toggleClass('plan-modal', 'open', true); }
+function closePlanEditor() { toggleClass('plan-modal', 'open', false); }
 function setPlan(plan) {
   currentPlan = (plan && PLAN_INFO[plan]) ? plan : null;
   savePlan();
@@ -957,16 +1424,17 @@ function setPlan(plan) {
   renderPlanChip();
   renderInvoiceList();
   refreshBudgetInputs();
-  renderBudgetTable();
   applyFilter();
 }
 function renderPlanChip() {
   const el = document.getElementById('plan-chip');
-  if (!el) return;
-  el.textContent = currentPlan ? 'Plan: ' + PLAN_INFO[currentPlan].label : 'Plan: not set';
+  if (el) el.textContent = currentPlan ? 'Plan: ' + PLAN_INFO[currentPlan].label : 'Plan: not set';
 }
 
-// ── Invoices (localStorage-backed) ────────────────────────────────────────
+// ── Invoices + Real Cost (localStorage-backed) ────────────────────────────
+// Real Cost = estimate x (what you paid / what the API estimate was) for the
+// month. Invoices are Anthropic's, so only Claude Code usage is ever scaled;
+// Codex rows have no Real Cost.
 const INVOICES_LS_KEY = 'cu_invoices_v1';
 let invoices = loadInvoices();
 let invoiceMonthRatio = {};
@@ -988,182 +1456,369 @@ function genInvoiceId() {
 }
 // An invoice belongs to the account that was selected when it was entered.
 // Legacy invoices (saved before accounts existed) carry '' and so count only
-// toward Combined — the same bucket their amounts were originally entered for.
+// toward Combined, the same bucket their amounts were originally entered for.
 function invoicesInScope() {
   if (selectedAccount === '') return invoices;
   return invoices.filter(inv => (inv.account || '') === selectedAccount);
 }
-
 function computeInvoiceMonthRatio() {
   const manualActual = {};
   for (const inv of invoicesInScope()) {
-    const ym = (inv.date || '').slice(0, 7);
-    if (!ym) continue;
-    manualActual[ym] = (manualActual[ym] || 0) + inv.amount;
+    const ym = monthOf(inv.date);
+    if (ym) manualActual[ym] = (manualActual[ym] || 0) + inv.amount;
   }
   const estimated = {};
-  const monthsWithUsage = new Set();
-  if (rawData && rawData.sessions_all) {
-    for (const s of rawData.sessions_all) {
-      const ym = (s.last_date || '').slice(0, 7);
-      if (!ym || !matchesAccount(s)) continue;
-      monthsWithUsage.add(ym);
-      estimated[ym] = (estimated[ym] || 0) + calcCost(s.model, s.input, s.output, s.cache_read, s.cache_creation);
-    }
+  for (const r of (rawData?.daily_by_model || [])) {
+    if ((r.source || 'claude') !== 'claude' || !matchesAccount(r)) continue;
+    const ym = monthOf(r.day);
+    if (ym) estimated[ym] = (estimated[ym] || 0) + rowCost(r);
   }
   const actual = {};
   const planPrice = currentPlan ? PLAN_INFO[currentPlan].price : 0;
-  if (planPrice > 0) {
-    for (const ym of monthsWithUsage) actual[ym] = planPrice;
-  }
+  if (planPrice > 0) for (const ym of Object.keys(estimated)) actual[ym] = planPrice;
   for (const ym of Object.keys(manualActual)) actual[ym] = manualActual[ym];
-  const r = {};
-  for (const ym of Object.keys(actual)) {
-    r[ym] = estimated[ym] > 0 ? actual[ym] / estimated[ym] : null;
-  }
-  return r;
+  const ratio = {};
+  for (const ym of Object.keys(actual)) ratio[ym] = estimated[ym] > 0 ? actual[ym] / estimated[ym] : null;
+  return ratio;
 }
+// Real Cost of a filtered session row: each in-range day/model bucket is
+// scaled by its own month's ratio. null when no bucket has a ratio.
 function sessionRealCost(s) {
-  const ym = (s.last_date || '').slice(0, 7);
-  const r = invoiceMonthRatio[ym];
-  if (r == null) return null;
-  const est = calcCost(s.model, s.input, s.output, s.cache_read, s.cache_creation);
-  return est * r;
+  if ((s.source || 'claude') !== 'claude') return null;
+  let total = null;
+  for (const r of (s.by_model || [])) {
+    const ratio = invoiceMonthRatio[monthOf(r.day)];
+    if (ratio == null) continue;
+    total = (total || 0) + rowCost(r) * ratio;
+  }
+  return total;
+}
+function realCostCell(row) {
+  return row.real_cost != null
+    ? `<td class="real-cost">${fmtCost(row.real_cost)}</td>`
+    : `<td class="cost-na">n/a</td>`;
+}
+function renderInvoiceList() {
+  const list = document.getElementById('invoice-list');
+  const empty = document.getElementById('invoice-empty');
+  if (!list || !empty) return;
+  // Show only the invoices that feed the current view's Real Cost
+  const scoped = invoicesInScope();
+  if (!scoped.length) {
+    empty.hidden = !!currentPlan;
+    list.innerHTML = '';
+    return;
+  }
+  empty.hidden = true;
+  const sorted = scoped.slice().sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+  list.innerHTML = sorted.map(inv => `<div class="invoice-row">
+    <span class="num">${esc(inv.date)}</span>
+    <span class="inv-amount">$${inv.amount.toFixed(2)}</span>
+    <button class="inv-delete" onclick="deleteInvoice('${esc(inv.id)}')" title="Delete">&times;</button>
+  </div>`).join('');
+}
+function openInvoiceEditor() {
+  document.getElementById('invoice-date-input').value = '';
+  document.getElementById('invoice-amount-input').value = '';
+  document.getElementById('invoice-modal-error').textContent = '';
+  toggleClass('invoice-modal', 'open', true);
+  setTimeout(() => document.getElementById('invoice-date-input').focus?.(), 0);
+}
+function closeInvoiceEditor() { toggleClass('invoice-modal', 'open', false); }
+function saveInvoiceFromEditor() {
+  const date = document.getElementById('invoice-date-input').value.trim();
+  const amountStr = document.getElementById('invoice-amount-input').value.trim();
+  const errEl = document.getElementById('invoice-modal-error');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) { errEl.textContent = 'Please pick a valid date.'; return; }
+  const amount = parseFloat(amountStr);
+  if (!isFinite(amount) || amount <= 0) { errEl.textContent = 'Amount must be a positive number.'; return; }
+  // Tag with the account being viewed, so each account's bills stay its own
+  invoices.push({ id: genInvoiceId(), date, amount, account: selectedAccount });
+  saveInvoices();
+  closeInvoiceEditor();
+  renderInvoiceList();
+  applyFilter();
+}
+function deleteInvoice(id) {
+  const inv = invoices.find(x => x.id === id);
+  if (!inv) return;
+  if (!confirm('Delete invoice ' + inv.date + ' ($' + inv.amount.toFixed(2) + ')?')) return;
+  invoices = invoices.filter(x => x.id !== id);
+  saveInvoices();
+  renderInvoiceList();
+  applyFilter();
 }
 
+// ── Budget vs Usage (localStorage-backed) ─────────────────────────────────
+const BUDGET_LS_KEY = 'cu_budget_v1';
+// ROUGH GUESSES: Anthropic does not publish per-week token caps for Claude Code
+// plans; limits are rolling usage windows, not token counts. Placeholders
+// scaled 1x/5x/20x. Override with your own number.
+const DEFAULT_WEEKLY_BUDGET_TOKENS = { pro: 10_000_000, max5: 50_000_000, max20: 200_000_000 };
+const OPUS_OUTPUT_RATE_PER_MTOK = 25.0;
+const WEEKS_SHOWN = 8;
+const MONTHS_SHOWN = 6;
+let budgetOverrides = loadBudget();
+let budgetView = 'week';
+function loadBudget() {
+  try { return JSON.parse(localStorage.getItem(BUDGET_LS_KEY) || '{}') || {}; } catch (e) { return {}; }
+}
+function saveBudget() {
+  try { localStorage.setItem(BUDGET_LS_KEY, JSON.stringify(budgetOverrides)); } catch (e) {}
+}
+function weeklyBudget() {
+  if (budgetOverrides.weekly > 0) return budgetOverrides.weekly;
+  return currentPlan ? (DEFAULT_WEEKLY_BUDGET_TOKENS[currentPlan] || 0) : 0;
+}
+function monthlyBudget() {
+  if (budgetOverrides.monthly > 0) return budgetOverrides.monthly;
+  const w = weeklyBudget();
+  return w > 0 ? Math.round(w * 4.345) : 0;
+}
+function setBudget(kind, value) {
+  const n = parseFloat(value);
+  if (isFinite(n) && n > 0) budgetOverrides[kind] = Math.round(n);
+  else delete budgetOverrides[kind];
+  saveBudget();
+  renderBudgetTable();
+}
+function setBudgetView(v) {
+  budgetView = v;
+  toggleClass('budget-tab-week', 'active', v === 'week');
+  toggleClass('budget-tab-month', 'active', v === 'month');
+  document.getElementById('budget-period-head').textContent = v === 'week' ? 'Week' : 'Month';
+  renderBudgetTable();
+}
+function isoWeekKey(dateStr) {
+  const d = new Date(Date.UTC(+dateStr.slice(0, 4), +dateStr.slice(5, 7) - 1, +dateStr.slice(8, 10)));
+  const dayNum = (d.getUTCDay() + 6) % 7;
+  d.setUTCDate(d.getUTCDate() - dayNum + 3);
+  const firstThursday = new Date(Date.UTC(d.getUTCFullYear(), 0, 4));
+  firstThursday.setUTCDate(firstThursday.getUTCDate() - (firstThursday.getUTCDay() + 6) % 7 + 3);
+  const week = 1 + Math.round((d - firstThursday) / (7 * 86400000));
+  return d.getUTCFullYear() + '-W' + String(week).padStart(2, '0');
+}
+function currentPeriodKeys() {
+  const today = new Date((rawData?.generated_at || new Date().toISOString()).slice(0, 10) + 'T00:00:00Z');
+  const ymd = d => d.toISOString().slice(0, 10);
+  const keys = [];
+  if (budgetView === 'week') {
+    for (let i = WEEKS_SHOWN - 1; i >= 0; i--) {
+      const k = isoWeekKey(ymd(new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - i * 7))));
+      if (!keys.includes(k)) keys.push(k);
+    }
+  } else {
+    for (let i = MONTHS_SHOWN - 1; i >= 0; i--) {
+      keys.push(ymd(new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth() - i, 1))).slice(0, 7));
+    }
+  }
+  return keys;
+}
+function bucketUsage() {
+  // Exclude cache_read: in Claude Code it dominates (each turn re-reads the
+  // whole context from cache) and doesn't reflect plan metering.
+  const m = {};
+  const keyFn = budgetView === 'week' ? isoWeekKey : monthOf;
+  for (const r of (rawData?.daily_by_model || [])) {
+    if (!r.day || (r.source || 'claude') !== 'claude' || !matchesAccount(r)) continue;
+    const k = keyFn(r.day);
+    m[k] = (m[k] || 0) + (r.input || 0) + (r.output || 0) + (r.cache_creation || 0);
+  }
+  return m;
+}
+function formatMonthLabel(ym) {
+  const names = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+  const [y, m] = ym.split('-');
+  return names[+m - 1] + ' ' + y;
+}
+function renderBudgetTable() {
+  const budget = budgetView === 'week' ? weeklyBudget() : monthlyBudget();
+  const emptyEl = document.getElementById('budget-empty');
+  const tableEl = document.getElementById('budget-table');
+  if (!emptyEl || !tableEl) return;
+  if (!budget || !rawData) {
+    emptyEl.hidden = false;
+    tableEl.hidden = true;
+    document.getElementById('budget-body').innerHTML = '';
+    return;
+  }
+  emptyEl.hidden = true;
+  tableEl.hidden = false;
+  const buckets = bucketUsage();
+  document.getElementById('budget-body').innerHTML = currentPeriodKeys().map(k => {
+    const used = buckets[k] || 0;
+    const unused = Math.max(0, budget - used);
+    const over = used > budget;
+    const unusedCost = unused * OPUS_OUTPUT_RATE_PER_MTOK / 1_000_000;
+    const label = budgetView === 'week' ? k : formatMonthLabel(k);
+    return `<tr>
+      <td>${esc(label)}</td>
+      <td class="num">${fmt(used)}</td>
+      <td class="num">${fmt(budget)}</td>
+      <td class="num">${over ? '<span class="wasted-cost hit">over by ' + fmt(used - budget) + '</span>' : fmt(unused)}</td>
+      <td class="wasted-cost${over ? ' hit' : ''}">${over ? '&mdash;' : '$' + unusedCost.toFixed(2)}</td>
+    </tr>`;
+  }).join('');
+}
+function refreshBudgetInputs() {
+  const wIn = document.getElementById('budget-weekly-input');
+  const mIn = document.getElementById('budget-monthly-input');
+  if (!wIn || !mIn) return;
+  wIn.placeholder = weeklyBudget() > 0 ? String(weeklyBudget()) : 'weekly';
+  mIn.placeholder = monthlyBudget() > 0 ? String(monthlyBudget()) : 'monthly';
+  wIn.value = budgetOverrides.weekly || '';
+  mIn.value = budgetOverrides.monthly || '';
+}
+
+// ── Project groups (localStorage-backed) ──────────────────────────────────
+const GROUPS_LS_KEY = 'cu_project_groups_v1';
+let projectGroups = loadGroups();
+let editingGroupId = null;
+function loadGroups() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(GROUPS_LS_KEY) || '[]');
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(g => g && typeof g.name === 'string' && Array.isArray(g.projects));
+  } catch (e) { return []; }
+}
+function saveGroups() {
+  try { localStorage.setItem(GROUPS_LS_KEY, JSON.stringify(projectGroups)); } catch (e) {}
+}
+function genGroupId() {
+  return 'g_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+}
+function projectToGroupMap(excludeId) {
+  const m = {};
+  for (const g of projectGroups) {
+    if (g.id === excludeId) continue;
+    for (const p of g.projects) m[p] = g;
+  }
+  return m;
+}
+function allKnownProjects() {
+  if (!rawData || !rawData.sessions_all) return [];
+  return Array.from(new Set(rawData.sessions_all.map(s => s.project))).sort((a, b) => a.localeCompare(b));
+}
+// byProject rows are keyed by (project, tool), so one project name can have a
+// Claude Code row and a Codex row; a group counts both.
 function aggregateGroups(byProject) {
   const idx = {};
-  for (const p of byProject) idx[p.project] = p;
+  for (const p of byProject) (idx[p.project] = idx[p.project] || []).push(p);
   return projectGroups.map(g => {
-    const totals = {
+    const t = {
       id: g.id, name: g.name, projects: g.projects.slice(),
       input: 0, output: 0, cache_read: 0, cache_creation: 0,
-      turns: 0, sessions: 0, cost: 0, project_count: 0,
-      real_cost: null, _has_real: false,
+      turns: 0, sessions: 0, cost: 0, real_cost: null,
     };
     for (const name of g.projects) {
-      const p = idx[name]; if (!p) continue;
-      totals.input          += p.input;
-      totals.output         += p.output;
-      totals.cache_read     += p.cache_read;
-      totals.cache_creation += p.cache_creation;
-      totals.turns          += p.turns;
-      totals.sessions       += p.sessions;
-      totals.cost           += p.cost;
-      totals.project_count++;
-      if (p._has_real) {
-        totals.real_cost = (totals.real_cost || 0) + (p.real_cost || 0);
-        totals._has_real = true;
+      for (const p of (idx[name] || [])) {
+        t.input += p.input; t.output += p.output;
+        t.cache_read += p.cache_read; t.cache_creation += p.cache_creation;
+        t.turns += p.turns; t.sessions += p.sessions; t.cost += p.cost;
+        if (p.real_cost != null) t.real_cost = (t.real_cost || 0) + p.real_cost;
       }
     }
-    return totals;
+    return t;
   }).sort((a, b) => b.cost - a.cost);
 }
-
-// Tables reveal rows in steps: 10 -> 25 -> 50, capped at 50 because rendering
-// more than that visibly hurts performance. Past 50 the footer offers a
-// "Download CSV to see more" link instead of another in-table step, plus a
-// Show less button that resets straight back to 10. Limits persist across
-// re-renders so sorting/filtering keeps the user's chosen depth (visible rows
-// always reflect the active sort).
-const TABLE_STEPS = [10, 25, 50];
-const TABLE_MAX = TABLE_STEPS[TABLE_STEPS.length - 1];  // hard cap on in-table rows
-function nextTableLimit(current, total) {
-  for (const s of TABLE_STEPS) {
-    if (s > current && s < total) return s;
+function renderGroupCostTable(byGroup) {
+  const emptyEl = document.getElementById('group-cost-empty');
+  const tableEl = document.getElementById('group-cost-table');
+  if (!byGroup.length) {
+    emptyEl.hidden = false;
+    tableEl.hidden = true;
+    document.getElementById('group-cost-body').innerHTML = '';
+    return;
   }
-  return Math.min(total, TABLE_MAX);  // reveal everything, but never past the cap
+  emptyEl.hidden = true;
+  tableEl.hidden = false;
+  document.getElementById('group-cost-body').innerHTML = byGroup.map(g => {
+    const projList = g.projects.length ? g.projects.map(esc).join(', ') : '<span class="muted">no projects</span>';
+    return `<tr>
+      <td><strong>${esc(g.name)}</strong></td>
+      <td class="group-projects-cell" title="${esc(g.projects.join(', '))}">${projList}</td>
+      <td class="num">${g.sessions}</td>
+      <td class="num">${fmt(g.turns)}</td>
+      <td class="num">${fmt(g.input)}</td>
+      <td class="num">${fmt(g.output)}</td>
+      <td class="cost">${fmtCost(g.cost)}</td>
+      ${realCostCell(g)}
+      <td><div class="group-actions">
+        <button class="export-btn" onclick="openGroupEditor('${esc(g.id)}')">Edit</button>
+        <button class="export-btn" onclick="deleteGroup('${esc(g.id)}')">Delete</button>
+      </div></td>
+    </tr>`;
+  }).join('');
 }
-let modelLimit = TABLE_STEPS[0];
-let sessionsLimit = TABLE_STEPS[0];
-let projectLimit = TABLE_STEPS[0];
-let branchLimit = TABLE_STEPS[0];
-let hourlyTZ = 'local';  // 'local' or 'utc'
-
-// ── Peak-hour config ───────────────────────────────────────────────────────
-// Anthropic throttles Mon–Fri 05:00–11:00 PT. We approximate as fixed UTC hours
-// 12–17 (matches PDT; during PST the window shifts by 1h — accepted simplification).
-const PEAK_HOURS_UTC = new Set([12, 13, 14, 15, 16, 17]);
-
-// Local-timezone offset in hours (signed). Fractional offsets (e.g. India UTC+5:30)
-// are rounded to the nearest hour for bucket alignment.
-function localOffsetHours() {
-  return Math.round(-new Date().getTimezoneOffset() / 60);
-}
-
-// Return the UTC hour (0–23) corresponding to a displayed-hour bucket.
-function displayHourToUTC(displayHour, tzMode) {
-  if (tzMode === 'utc') return displayHour;
-  return ((displayHour - localOffsetHours()) % 24 + 24) % 24;
-}
-
-// Return the displayed-hour bucket for a UTC hour.
-function utcHourToDisplay(utcHour, tzMode) {
-  if (tzMode === 'utc') return utcHour;
-  return ((utcHour + localOffsetHours()) % 24 + 24) % 24;
-}
-
-function isPeakHour(displayHour, tzMode) {
-  return PEAK_HOURS_UTC.has(displayHourToUTC(displayHour, tzMode));
-}
-
-function formatHourLabel(h) {
-  return String(h).padStart(2, '0') + ':00';
-}
-
-function tzDisplayName(tzMode) {
-  if (tzMode === 'utc') return 'UTC';
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Local';
-  } catch(e) {
-    return 'Local';
+function openGroupEditor(groupId) {
+  editingGroupId = groupId || null;
+  const existing = editingGroupId ? projectGroups.find(g => g.id === editingGroupId) : null;
+  document.getElementById('group-modal-title').textContent = existing ? 'Edit Group' : 'New Group';
+  document.getElementById('group-name-input').value = existing ? existing.name : '';
+  document.getElementById('group-modal-error').textContent = '';
+  const taken = projectToGroupMap(editingGroupId);
+  const selected = new Set(existing ? existing.projects : []);
+  const projects = allKnownProjects();
+  const listEl = document.getElementById('modal-projects');
+  if (!projects.length) {
+    listEl.innerHTML = '<div class="proj-row muted">No projects found yet. Scan first.</div>';
+  } else {
+    listEl.innerHTML = projects.map(name => {
+      const owner = taken[name];
+      const tag = owner ? `<span class="taken-tag">in: ${esc(owner.name)}</span>` : '';
+      return `<label class="${owner ? 'proj-row disabled' : 'proj-row'}">
+        <input type="checkbox" value="${esc(name)}" ${selected.has(name) ? 'checked' : ''} ${owner ? 'disabled' : ''} />
+        <span>${esc(name)}</span>
+        ${tag}
+      </label>`;
+    }).join('');
   }
+  toggleClass('group-modal', 'open', true);
+  setTimeout(() => document.getElementById('group-name-input').focus?.(), 0);
 }
-
-// ── Pricing (Anthropic API, April 2026) ────────────────────────────────────
-const PRICING = {
-  'claude-fable-5':     { input: 10.00, output: 50.00, cache_write: 12.50, cache_read: 1.00 },
-  'claude-opus-4-7':    { input:  5.00, output: 25.00, cache_write:  6.25, cache_read: 0.50 },
-  'claude-opus-4-6':    { input:  5.00, output: 25.00, cache_write:  6.25, cache_read: 0.50 },
-  'claude-opus-4-5':    { input:  5.00, output: 25.00, cache_write:  6.25, cache_read: 0.50 },
-  'claude-sonnet-4-7':  { input:  3.00, output: 15.00, cache_write:  3.75, cache_read: 0.30 },
-  'claude-sonnet-4-6':  { input:  3.00, output: 15.00, cache_write:  3.75, cache_read: 0.30 },
-  'claude-sonnet-4-5':  { input:  3.00, output: 15.00, cache_write:  3.75, cache_read: 0.30 },
-  'claude-haiku-4-7':   { input:  1.00, output:  5.00, cache_write:  1.25, cache_read: 0.10 },
-  'claude-haiku-4-6':   { input:  1.00, output:  5.00, cache_write:  1.25, cache_read: 0.10 },
-  'claude-haiku-4-5':   { input:  1.00, output:  5.00, cache_write:  1.25, cache_read: 0.10 },
-};
-
-function isBillable(model) {
-  if (!model) return false;
-  const m = model.toLowerCase();
-  return m.includes('fable') || m.includes('opus') || m.includes('sonnet') || m.includes('haiku');
+function closeGroupEditor() {
+  toggleClass('group-modal', 'open', false);
+  editingGroupId = null;
 }
-
-function getPricing(model) {
-  if (!model) return null;
-  if (PRICING[model]) return PRICING[model];
-  for (const key of Object.keys(PRICING)) {
-    if (model.startsWith(key)) return PRICING[key];
+function saveGroupFromEditor() {
+  const name = document.getElementById('group-name-input').value.trim();
+  const errEl = document.getElementById('group-modal-error');
+  if (!name) { errEl.textContent = 'Group name is required.'; return; }
+  if (projectGroups.some(g => g.name.toLowerCase() === name.toLowerCase() && g.id !== editingGroupId)) {
+    errEl.textContent = 'A group with this name already exists.'; return;
   }
-  const m = model.toLowerCase();
-  if (m.includes('fable'))  return PRICING['claude-fable-5'];
-  if (m.includes('opus'))   return PRICING['claude-opus-4-7'];
-  if (m.includes('sonnet')) return PRICING['claude-sonnet-4-6'];
-  if (m.includes('haiku'))  return PRICING['claude-haiku-4-5'];
-  return null;
+  const selected = Array.from(document.querySelectorAll('#modal-projects input[type=checkbox]:not([disabled]):checked')).map(c => c.value);
+  if (editingGroupId) {
+    const g = projectGroups.find(x => x.id === editingGroupId);
+    if (g) { g.name = name; g.projects = selected; }
+  } else {
+    projectGroups.push({ id: genGroupId(), name, projects: selected });
+  }
+  saveGroups();
+  closeGroupEditor();
+  applyFilter();
 }
-
-function calcCost(model, inp, out, cacheRead, cacheCreation) {
-  if (!isBillable(model)) return 0;
-  const p = getPricing(model);
-  if (!p) return 0;
-  return (
-    inp           * p.input       / 1e6 +
-    out           * p.output      / 1e6 +
-    cacheRead     * p.cache_read  / 1e6 +
-    cacheCreation * p.cache_write / 1e6
-  );
+function deleteGroup(id) {
+  const g = projectGroups.find(x => x.id === id);
+  if (!g || !confirm('Delete group "' + g.name + '"? Projects are not affected.')) return;
+  projectGroups = projectGroups.filter(x => x.id !== id);
+  saveGroups();
+  applyFilter();
+}
+function exportGroupsCSV() {
+  const header = ['Group', 'Project', 'Sessions', 'Turns', 'Input', 'Output', 'Cache Read', 'Cache Creation', 'Est. Cost', 'Real Cost'];
+  const real = x => x.real_cost != null ? x.real_cost.toFixed(4) : '';
+  const rows = [];
+  for (const g of projectGroups) {
+    const t = lastByGroup.find(x => x.id === g.id);
+    if (t) rows.push([g.name, '(total)', t.sessions, t.turns, t.input, t.output, t.cache_read, t.cache_creation, t.cost.toFixed(4), real(t)]);
+    for (const name of g.projects) {
+      const ps = lastByProject.filter(p => p.project === name);
+      if (!ps.length) rows.push([g.name, name, 0, 0, 0, 0, 0, 0, '0.0000', '']);
+      for (const p of ps) rows.push([g.name, name, p.sessions, p.turns, p.input, p.output, p.cache_read, p.cache_creation, p.cost.toFixed(4), real(p)]);
+    }
+  }
+  downloadCSV('groups', header, rows);
 }
 
 // ── Formatting ─────────────────────────────────────────────────────────────
@@ -1213,10 +1868,35 @@ const TOKEN_HOVER = {
 // blue, mauve, ochre, taupe, terracotta) rather than a saturated rainbow.
 const MODEL_COLORS = ['#D97757','#C9A26B','#7FA98C','#6E97A8','#B98AA0','#D9A84E','#A88B6A','#C2705A'];
 
+// Subagent type swatches (table tag tint) — warm/neutral, matching the palette.
+const AGENT_TYPE_COLORS = {
+  'general-purpose':   '#6E97A8',
+  'Explore':           '#9B7EC7',
+  'Plan':              '#D9A84E',
+  'claude-code-guide': '#48A0C7',
+  'auto-compact':      '#A88B6A',
+  'unknown':           '#4F4F50',
+};
+function colorForAgentType(t) {
+  return Object.prototype.hasOwnProperty.call(AGENT_TYPE_COLORS, t) ? AGENT_TYPE_COLORS[t] : '#7FA98C';
+}
+function fmtDuration(ms) {
+  if (!ms || ms < 0) return '—';
+  const s = Math.round(ms / 1000);
+  if (s < 60) return s + 's';
+  const m = Math.floor(s / 60), r = s % 60;
+  if (m < 60) return r ? `${m}m${r}s` : `${m}m`;
+  const h = Math.floor(m / 60);
+  return `${h}h${m % 60}m`;
+}
+
 // Tooltip color swatches: solid fill, no border (Chart.js's default draws a
 // bordered box that looked offset/inconsistent). Lines use their solid stroke
 // color instead of the translucent area fill.
 Chart.defaults.color = C.axis;
+// This page recreates charts when filters change. Chart.js 4.4.0 can run a
+// delayed resize after a chart is destroyed, so use its immediate resize path.
+Chart.defaults.resizeDelay = 0;
 // multiKeyBackground defaults to white and is drawn behind each tooltip swatch,
 // peeking out as a thin white border on plain-box charts — make it transparent.
 Chart.defaults.plugins.tooltip.multiKeyBackground = 'transparent';
@@ -1232,7 +1912,7 @@ Chart.defaults.plugins.tooltip.callbacks.labelColor = (ctx) => {
 // series the user toggled off. We track hidden series by label per chart and
 // reapply on rebuild: dataset charts via `dataset.hidden`, the doughnut via
 // per-slice data visibility (see applyModelHidden).
-const hiddenSeries = { daily: new Set(), hourly: new Set(), project: new Set(), model: new Set() };
+const hiddenSeries = { daily: new Set(), hourly: new Set(), project: new Set(), model: new Set(), subagent: new Set() };
 function legendToggle(key) {
   return (e, item, legend) => {
     const ci = legend.chart;
@@ -1249,43 +1929,34 @@ const RANGE_TICKS  = { 'today': 1, 'week': 7, 'month': 15, 'prev-month': 15, '7d
 const VALID_RANGES = Object.keys(RANGE_LABELS);
 
 function rangeIncludesToday(range) {
-  if (range === 'all') return true;
-  const { start, end } = getRangeBounds(range);
-  const today = new Date().toISOString().slice(0, 10);
-  if (start && today < start) return false;
-  if (end && today > end) return false;
-  return true;
+  if (!rawData) return false;
+  const today = rawData.generated_at.slice(0, 10);
+  const { start, end } = getRangeBounds(range, today);
+  return (!start || today >= start) && (!end || today <= end);
 }
 
-function getRangeBounds(range) {
+function getRangeBounds(range, today = rawData.generated_at.slice(0, 10)) {
   if (range === 'all') return { start: null, end: null };
-  const today = new Date();
-  const iso = d => d.toISOString().slice(0, 10);
-  if (range === 'today') {
-    const t = iso(today);
-    return { start: t, end: t };
-  }
+  if (range === 'today') return { start: today, end: today };
+
+  // Use UTC for arithmetic on the server's date, independent of browser DST.
+  const date = new Date(today + 'T00:00:00Z');
+  const year = date.getUTCFullYear();
+  const month = date.getUTCMonth();
+  const day = date.getUTCDate();
+  const iso = (m, d) => new Date(Date.UTC(year, m, d)).toISOString().slice(0, 10);
   if (range === 'week') {
-    const day = today.getDay();
-    const diffToMon = day === 0 ? 6 : day - 1;
-    const mon = new Date(today); mon.setDate(today.getDate() - diffToMon);
-    const sun = new Date(mon); sun.setDate(mon.getDate() + 6);
-    return { start: iso(mon), end: iso(sun) };
+    const monday = day - (date.getUTCDay() + 6) % 7;
+    return { start: iso(month, monday), end: iso(month, monday + 6) };
   }
   if (range === 'month') {
-    const start = new Date(today.getFullYear(), today.getMonth(), 1);
-    const end = new Date(today.getFullYear(), today.getMonth() + 1, 0);
-    return { start: iso(start), end: iso(end) };
+    return { start: iso(month, 1), end: iso(month + 1, 0) };
   }
   if (range === 'prev-month') {
-    const start = new Date(today.getFullYear(), today.getMonth() - 1, 1);
-    const end = new Date(today.getFullYear(), today.getMonth(), 0);
-    return { start: iso(start), end: iso(end) };
+    return { start: iso(month - 1, 1), end: iso(month, 0) };
   }
   const days = range === '7d' ? 7 : range === '30d' ? 30 : 90;
-  const d = new Date();
-  d.setDate(d.getDate() - days);
-  return { start: iso(d), end: null };
+  return { start: iso(month, day - days + 1), end: today };
 }
 
 function readURLRange() {
@@ -1293,69 +1964,13 @@ function readURLRange() {
   return VALID_RANGES.includes(p) ? p : '30d';
 }
 
-// ── Account switcher ───────────────────────────────────────────────────────
-// Only rendered when the machine has more than one Claude account. Sessions the
-// scanner couldn't attribute have account '' and appear in Combined only.
-function readURLAccount(allAccounts) {
-  const p = new URLSearchParams(window.location.search).get('account');
-  return allAccounts.some(a => a.account === p) ? p : '';
-}
-
-function buildAccountUI(allAccounts) {
-  const wrap = document.getElementById('account-filter');
-  const host = document.getElementById('account-buttons');
-  if (!wrap || !host) return;
-
-  // A single-account machine gets no switcher at all
-  if (allAccounts.length < 2) {
-    wrap.hidden = true;
-    selectedAccount = '';
-    return;
-  }
-
-  // Built with listeners rather than inline onclick — account names come from
-  // the DB and would otherwise need escaping for both HTML and JS string context
-  const entries = allAccounts.map(a => ({ value: a.account, label: a.label, title: a.account }));
-  entries.push({ value: '', label: 'Combined', title: 'All accounts combined' });
-
-  host.innerHTML = '';
-  entries.forEach(e => {
-    const btn = document.createElement('button');
-    btn.className = 'range-btn';
-    btn.dataset.account = e.value;
-    btn.title = e.title;
-    btn.textContent = e.label;
-    btn.classList.toggle('active', e.value === selectedAccount);
-    btn.addEventListener('click', () => setAccount(e.value));
-    host.appendChild(btn);
-  });
-  wrap.hidden = false;
-}
-
-function setAccount(account) {
-  selectedAccount = account;
-  document.querySelectorAll('#account-buttons .range-btn').forEach(btn =>
-    btn.classList.toggle('active', btn.dataset.account === account)
-  );
-  updateURL();
-  applyFilter();
-  renderBudgetTable();
-}
-
-// Combined shows everything; otherwise the row must match the chosen account
-function matchesAccount(row) {
-  return selectedAccount === '' || row.account === selectedAccount;
-}
-
 function setRange(range) {
   selectedRange = range;
-  // Scoped to #range-buttons: the account switcher reuses .range-btn styling
-  document.querySelectorAll('#range-buttons .range-btn').forEach(btn =>
-    btn.classList.toggle('active', btn.dataset.range === range)
-  );
+  const sel = document.getElementById('range-select');
+  if (sel) sel.value = range;  // keep the dropdown in sync with programmatic calls
   updateURL();
-  applyFilter();
   scheduleAutoRefresh();
+  return loadData(true);
 }
 
 function setHourlyTZ(mode) {
@@ -1369,52 +1984,149 @@ function setHourlyTZ(mode) {
 // ── Model filter ───────────────────────────────────────────────────────────
 function modelPriority(m) {
   const ml = m.toLowerCase();
-  if (ml.includes('fable'))  return 0;
+  if (ml.includes('fable') || ml.includes('mythos')) return 0;
   if (ml.includes('opus'))   return 1;
   if (ml.includes('sonnet')) return 2;
   if (ml.includes('haiku'))  return 3;
   return 4;
 }
 
+function sortedModels(models) {
+  return [...models].sort((a, b) => {
+    const pa = modelPriority(a), pb = modelPriority(b);
+    return pa !== pb ? pa - pb : a.localeCompare(b);
+  });
+}
+
+// Compact display name for the collapsed trigger, e.g. "claude-opus-4-8" ->
+// "Opus 4.8", "claude-fable-5" -> "Fable 5". Non-Anthropic ids fall back to the
+// basename with any provider prefix and trailing date suffix stripped.
+function shortModelName(m) {
+  const ml = m.toLowerCase();
+  let family = null;
+  if (ml.includes('fable'))       family = 'Fable';
+  else if (ml.includes('mythos')) family = 'Mythos';
+  else if (ml.includes('opus'))   family = 'Opus';
+  else if (ml.includes('sonnet')) family = 'Sonnet';
+  else if (ml.includes('haiku'))  family = 'Haiku';
+  if (family) {
+    // Minor version is 1-2 digits, so a date suffix ("claude-sonnet-4-20250514")
+    // isn't read as one.
+    const two = m.match(/(\d+)[._-](\d{1,2})(?!\d)/);
+    if (two) return family + ' ' + two[1] + '.' + two[2];
+    const one = m.match(/(\d+)/);
+    return one ? family + ' ' + one[1] : family;
+  }
+  let base = m.split('/').pop().split(':')[0];
+  base = base.replace(/[-_]?\d{6,}.*$/, '');
+  return base || m;
+}
+
 function readURLModels(allModels) {
   const param = new URLSearchParams(window.location.search).get('models');
-  if (!param) {
-    const billable = allModels.filter(m => isBillable(m));
-    // Fallback: if the user only has non-billable / unknown models (e.g. all
-    // local-LLM runs), default to all models so the dashboard isn't blank.
-    return new Set(billable.length ? billable : allModels);
-  }
+  if (param === null) return new Set(defaultModels(allModels));
   const fromURL = new Set(param.split(',').map(s => s.trim()).filter(Boolean));
   return new Set(allModels.filter(m => fromURL.has(m)));
 }
 
+function defaultModels(allModels) {
+  const codexModels = new Set(rawData?.codex_models);
+  const defaults = allModels.filter(m => !codexModels.has(m) && isBillable(m, 'claude'));
+  return [...new Set([...(defaults.length ? defaults : allModels), ...codexModels])];
+}
+
 function isDefaultModelSelection(allModels) {
-  const billable = allModels.filter(m => isBillable(m));
-  const expected = billable.length ? billable : allModels;
+  const expected = defaultModels(allModels);
   if (selectedModels.size !== expected.length) return false;
   return expected.every(m => selectedModels.has(m));
 }
 
 function buildFilterUI(allModels) {
-  const sorted = [...allModels].sort((a, b) => {
-    const pa = modelPriority(a), pb = modelPriority(b);
-    return pa !== pb ? pa - pb : a.localeCompare(b);
-  });
+  allModelsList = [...allModels];
   selectedModels = readURLModels(allModels);
-  const container = document.getElementById('model-checkboxes');
-  container.innerHTML = sorted.map(m => {
+  const sorted = sortedModels(allModels);
+  const codexModels = new Set(rawData?.codex_models);
+  const groups = [
+    ['Anthropic', sorted.filter(m => !codexModels.has(m) && isBillable(m, 'claude'))],
+    ['Codex', sorted.filter(m => codexModels.has(m))],
+    ['Other providers', sorted.filter(m => !codexModels.has(m) && !isBillable(m, 'claude'))],
+  ].filter(([, models]) => models.length);
+  const rowHTML = m => {
     const checked = selectedModels.has(m);
-    return `<label class="model-cb-label ${checked ? 'checked' : ''}" data-model="${esc(m)}">
+    return `<label class="model-cb-label ${checked ? 'checked' : ''}" data-model="${esc(m)}" title="${esc(m)}">
       <input type="checkbox" value="${esc(m)}" ${checked ? 'checked' : ''} onchange="onModelToggle(this)">
-      ${esc(m)}
+      <span class="model-cb-box">&#10003;</span>
+      <span class="model-cb-text">${esc(m)}</span>
     </label>`;
-  }).join('');
+  };
+  let html = '';
+  for (const [label, models] of groups) {
+    if (groups.length > 1) html += `<div class="model-group-label">${label}</div>`;
+    html += models.map(rowHTML).join('');
+  }
+  document.getElementById('model-checkboxes').innerHTML = html;
+  updateModelTriggerLabel();
 }
+
+// Collapsed trigger text, in priority order:
+//   "All models"     — everything selected
+//   "No models"      — nothing selected
+//   "All Anthropic"  — every Anthropic model (opus/sonnet/haiku/mythos/fable)
+//                      selected and no other provider; "+N" if some others too
+//   "Fable 5, Opus 4.7 +5" — otherwise, first two names + overflow count
+function updateModelTriggerLabel() {
+  const labelEl = document.getElementById('model-trigger-label');
+  if (!labelEl) return;
+  const n = selectedModels.size;
+  if (n === 0)                    { labelEl.textContent = 'No models';  return; }
+  if (n === allModelsList.length) { labelEl.textContent = 'All models'; return; }
+  const anthropic = allModelsList.filter(m => isBillable(m, 'claude'));
+  const others    = allModelsList.filter(m => !isBillable(m, 'claude'));
+  if (anthropic.length && anthropic.every(m => selectedModels.has(m))) {
+    // n < total (handled above), so when others exist at least one is unselected.
+    const otherSel = others.filter(m => selectedModels.has(m)).length;
+    labelEl.textContent = otherSel ? 'All Anthropic +' + otherSel : 'All Anthropic';
+    return;
+  }
+  const chosen = sortedModels(allModelsList).filter(m => selectedModels.has(m));
+  const shown = chosen.slice(0, 2).map(shortModelName);
+  const extra = chosen.length - shown.length;
+  labelEl.textContent = shown.join(', ') + (extra > 0 ? ' +' + extra : '');
+}
+
+function toggleModelPanel(event) {
+  if (event) event.stopPropagation();
+  const panel = document.getElementById('model-panel');
+  const trigger = document.getElementById('model-trigger');
+  const open = panel.hidden;
+  panel.hidden = !open;
+  trigger.classList.toggle('open', open);
+  trigger.setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+
+function closeModelPanel() {
+  const panel = document.getElementById('model-panel');
+  if (!panel || panel.hidden) return;
+  panel.hidden = true;
+  const trigger = document.getElementById('model-trigger');
+  trigger.classList.remove('open');
+  trigger.setAttribute('aria-expanded', 'false');
+}
+
+// Close the panel on outside click or Escape. Clicks inside #model-select
+// (including the checkboxes and All/None) keep it open so multiple models can
+// be toggled in one pass.
+document.addEventListener('click', (e) => {
+  const sel = document.getElementById('model-select');
+  if (sel && !sel.contains(e.target)) closeModelPanel();
+});
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModelPanel(); });
 
 function onModelToggle(cb) {
   const label = cb.closest('label');
   if (cb.checked) { selectedModels.add(cb.value);    label.classList.add('checked'); }
   else            { selectedModels.delete(cb.value); label.classList.remove('checked'); }
+  updateModelTriggerLabel();
   updateURL();
   applyFilter();
 }
@@ -1423,14 +2135,14 @@ function selectAllModels() {
   document.querySelectorAll('#model-checkboxes input').forEach(cb => {
     cb.checked = true; selectedModels.add(cb.value); cb.closest('label').classList.add('checked');
   });
-  updateURL(); applyFilter();
+  updateModelTriggerLabel(); updateURL(); applyFilter();
 }
 
 function clearAllModels() {
   document.querySelectorAll('#model-checkboxes input').forEach(cb => {
     cb.checked = false; selectedModels.delete(cb.value); cb.closest('label').classList.remove('checked');
   });
-  updateURL(); applyFilter();
+  updateModelTriggerLabel(); updateURL(); applyFilter();
 }
 
 // ── URL persistence ────────────────────────────────────────────────────────
@@ -1466,11 +2178,15 @@ function sortSessions(sessions) {
   return [...sessions].sort((a, b) => {
     let av, bv;
     if (sessionSortCol === 'cost') {
-      av = calcCost(a.model, a.input, a.output, a.cache_read, a.cache_creation);
-      bv = calcCost(b.model, b.input, b.output, b.cache_read, b.cache_creation);
+      av = sessionCost(a);
+      bv = sessionCost(b);
     } else if (sessionSortCol === 'duration_min') {
       av = parseFloat(a.duration_min) || 0;
       bv = parseFloat(b.duration_min) || 0;
+    } else if (sessionSortCol === 'last') {
+      // Local wall times can repeat or go backwards when daylight saving ends.
+      av = a.last_timestamp;
+      bv = b.last_timestamp;
     } else {
       av = a[sessionSortCol] ?? 0;
       bv = b[sessionSortCol] ?? 0;
@@ -1482,82 +2198,99 @@ function sortSessions(sessions) {
 }
 
 // ── Aggregation & filtering ────────────────────────────────────────────────
+function setTool(tool) {
+  selectedTool = tool;
+  applyFilter();
+}
+
+function inTool(source) {
+  return selectedTool === 'all' || (source || 'claude') === selectedTool;
+}
+
 function applyFilter() {
-  if (!rawData) return;
+  if (!rawData || appliedLoad < rangeLoad) return;
 
   const { start, end } = getRangeBounds(selectedRange);
 
-  // Filter daily rows by model + account + date range
-  const filteredDaily = rawData.daily_by_model.filter(r =>
-    selectedModels.has(r.model) && matchesAccount(r) &&
-    (!start || r.day >= start) && (!end || r.day <= end)
-  );
+  const inRangeAndModel = r =>
+    inTool(r.source) && matchesAccount(r) && selectedModels.has(r.model) &&
+    (!start || r.day >= start) && (!end || r.day <= end);
+
+  // Month ratios for Real Cost, from current invoices / plan + full history
+  invoiceMonthRatio = computeInvoiceMonthRatio();
+  const filteredDaily = rawData.daily_by_model.filter(inRangeAndModel);
 
   // Daily chart: aggregate by day
-  const dailyMap = {};
+  const dailyMap = Object.create(null);
   for (const r of filteredDaily) {
-    if (!dailyMap[r.day]) dailyMap[r.day] = { day: r.day, input: 0, output: 0, cache_read: 0, cache_creation: 0 };
+    if (!dailyMap[r.day]) dailyMap[r.day] = { day: r.day, input: 0, output: 0, cache_read: 0, cache_creation: 0, cost: 0, cache_write_cost: 0 };
     const d = dailyMap[r.day];
     d.input          += r.input;
     d.output         += r.output;
     d.cache_read     += r.cache_read;
     d.cache_creation += r.cache_creation;
+    d.cost           += rowCost(r);
+    d.cache_write_cost += cacheWriteCost(r);
   }
   const daily = Object.values(dailyMap).sort((a, b) => a.day.localeCompare(b.day));
 
   // By model: aggregate tokens + turns from daily data
-  const modelMap = {};
+  const modelMap = Object.create(null);
   for (const r of filteredDaily) {
-    if (!modelMap[r.model]) modelMap[r.model] = { model: r.model, input: 0, output: 0, cache_read: 0, cache_creation: 0, turns: 0, sessions: 0 };
+    if (!modelMap[r.model]) modelMap[r.model] = { model: r.model, input: 0, output: 0, cache_read: 0, cache_creation: 0, turns: 0, sessions: 0, cost: 0, billable: false };
     const m = modelMap[r.model];
     m.input          += r.input;
     m.output         += r.output;
     m.cache_read     += r.cache_read;
     m.cache_creation += r.cache_creation;
     m.turns          += r.turns;
+    m.cost           += rowCost(r);
+    m.billable      ||= isBillable(r.model, r.source);
   }
 
-  // Filter sessions by model + account + date range
-  const filteredSessions = rawData.sessions_all.filter(s =>
-    selectedModels.has(s.model) && matchesAccount(s) &&
-    (!start || s.last_date >= start) && (!end || s.last_date <= end)
-  );
-
-  // Add session counts into modelMap
-  for (const s of filteredSessions) {
-    if (modelMap[s.model]) modelMap[s.model].sessions++;
+  const filteredSessions = [];
+  for (const session of rawData.sessions_all) {
+    if (!inTool(session.source) || !matchesAccount(session)) continue;
+    // by_day_model rows carry no account of their own; the session's applies
+    const usage = session.by_day_model.filter(r => inRangeAndModel({ ...r, account: session.account }));
+    if (!usage.length) continue;
+    const models = new Set(usage.map(r => r.model));
+    const row = { ...session, by_model: usage };
+    if (!models.has(row.model)) {
+      row.model = (row.source === 'codex' ? [...models].sort() : sortedModels(models))[0];
+    }
+    for (const field of ['input', 'output', 'cache_read', 'cache_creation', 'cache_creation_1h', 'turns']) {
+      row[field] = usage.reduce((sum, r) => sum + r[field], 0);
+    }
+    for (const model of models) modelMap[model].sessions++;
+    filteredSessions.push(row);
   }
 
   const byModel = Object.values(modelMap).sort((a, b) => (b.input + b.output) - (a.input + a.output));
 
-  // Recompute month ratios from current invoices + raw sessions
-  invoiceMonthRatio = computeInvoiceMonthRatio();
-
   // By project: aggregate from filtered sessions
-  const projMap = {};
+  const projMap = Object.create(null);
   for (const s of filteredSessions) {
-    if (!projMap[s.project]) projMap[s.project] = { project: s.project, input: 0, output: 0, cache_read: 0, cache_creation: 0, turns: 0, sessions: 0, cost: 0, real_cost: null, _has_real: false };
-    const p = projMap[s.project];
+    const key = JSON.stringify([s.project, s.source || 'claude']);
+    if (!projMap[key]) projMap[key] = { project: s.project, source: s.source, input: 0, output: 0, cache_read: 0, cache_creation: 0, turns: 0, sessions: 0, cost: 0, real_cost: null };
+    const p = projMap[key];
     p.input          += s.input;
     p.output         += s.output;
     p.cache_read     += s.cache_read;
     p.cache_creation += s.cache_creation;
     p.turns          += s.turns;
     p.sessions++;
-    p.cost += calcCost(s.model, s.input, s.output, s.cache_read, s.cache_creation);
+    p.cost += sessionCost(s);
     const rc = sessionRealCost(s);
-    if (rc != null) {
-      p.real_cost = (p.real_cost || 0) + rc;
-      p._has_real = true;
-    }
+    if (rc != null) p.real_cost = (p.real_cost || 0) + rc;
   }
   const byProject = Object.values(projMap).sort((a, b) => (b.input + b.output) - (a.input + a.output));
 
   // By project+branch: aggregate from filtered sessions
-  const projBranchMap = {};
+  const projBranchMap = Object.create(null);
   for (const s of filteredSessions) {
-    const key = s.project + '\x00' + (s.branch || '');
-    if (!projBranchMap[key]) projBranchMap[key] = { project: s.project, branch: s.branch || '', input: 0, output: 0, cache_read: 0, cache_creation: 0, turns: 0, sessions: 0, cost: 0 };
+    const key = JSON.stringify([s.project, s.branch, s.source || 'claude']);
+    if (!projBranchMap[key]) projBranchMap[key] = { project: s.project, source: s.source, branch: s.branch || '', input: 0, output: 0, cache_read: 0, cache_creation: 0, turns: 0, sessions: 0, cost: 0 };
     const pb = projBranchMap[key];
     pb.input          += s.input;
     pb.output         += s.output;
@@ -1565,7 +2298,7 @@ function applyFilter() {
     pb.cache_creation += s.cache_creation;
     pb.turns          += s.turns;
     pb.sessions++;
-    pb.cost += calcCost(s.model, s.input, s.output, s.cache_read, s.cache_creation);
+    pb.cost += sessionCost(s);
   }
   const byProjectBranch = Object.values(projBranchMap).sort((a, b) => b.cost - a.cost);
 
@@ -1577,25 +2310,68 @@ function applyFilter() {
     output:         byModel.reduce((s, m) => s + m.output, 0),
     cache_read:     byModel.reduce((s, m) => s + m.cache_read, 0),
     cache_creation: byModel.reduce((s, m) => s + m.cache_creation, 0),
-    cost:           byModel.reduce((s, m) => s + calcCost(m.model, m.input, m.output, m.cache_read, m.cache_creation), 0),
+    cost:           byModel.reduce((s, m) => s + m.cost, 0),
+    subagent_tokens: (rawData.subagent_by_type || [])
+      .filter(inRangeAndModel)
+      .reduce((s, r) => s + r.input + r.output + r.cache_read + r.cache_creation, 0),
   };
 
-  // Hourly aggregation (filtered by model + account + range, then bucketed by UTC hour)
-  const hourlySrc = (rawData.hourly_by_model || []).filter(r =>
-    selectedModels.has(r.model) && matchesAccount(r) &&
-    (!start || r.day >= start) && (!end || r.day <= end)
+  // Apply the same local-day range before choosing the local or UTC hour.
+  const hourlySrc = (rawData.hourly_by_model || []).filter(inRangeAndModel);
+  const codexOnly = selectedTool === 'codex';
+  const splitPeak = selectedTool === 'all' && rawData.codex_models?.length > 0;
+  const hourlyAgg = aggregateHourly(hourlySrc, hourlyTZ, !codexOnly);
+  document.getElementById('peak-legend').hidden = codexOnly;
+  document.getElementById('peak-legend-scope').hidden = !splitPeak;
+  document.getElementById('peak-source-note').hidden = !codexOnly;
+  document.getElementById('cache-source-note').hidden = !codexOnly;
+  document.getElementById('subagent-source-note').hidden = !codexOnly;
+  document.getElementById('subagent-chart-wrap').hidden = codexOnly;
+  document.querySelectorAll('#sec-dispatches table, #sec-dispatches .export-btn').forEach(el => {
+    el.hidden = codexOnly;
+  });
+  document.getElementById('dispatch-source-note').hidden = !codexOnly;
+
+  // Subagent breakdown by type (filtered by range + selected models)
+  const subagentTypeMap = Object.create(null);
+  for (const r of (rawData.subagent_by_type || [])) {
+    if (!inRangeAndModel(r)) continue;
+    const k = r.agent_type;
+    if (!subagentTypeMap[k]) subagentTypeMap[k] = { agent_type: k, input: 0, output: 0, cache_read: 0, cache_creation: 0, turns: 0 };
+    const m = subagentTypeMap[k];
+    m.input += r.input; m.output += r.output;
+    m.cache_read += r.cache_read; m.cache_creation += r.cache_creation;
+    m.turns += r.turns;
+  }
+  const byAgentType = Object.values(subagentTypeMap).sort((a, b) =>
+    (b.input + b.output + b.cache_read + b.cache_creation) -
+    (a.input + a.output + a.cache_read + a.cache_creation));
+
+  // Top dispatches: filter by range + selected model. Keep the full filtered set
+  // (already ranked by tokens server-side) so the table can page it like Recent
+  // Sessions — show more/less plus CSV export of everything.
+  const filteredDispatches = (rawData.top_dispatches || []).filter(d =>
+    inRangeAndModel({ ...d, day: d.start_date })
   );
-  const hourlyAgg = aggregateHourly(hourlySrc, hourlyTZ);
 
   // Update daily chart title
   document.getElementById('daily-chart-title').textContent = 'Daily Token Usage \u2014 ' + RANGE_LABELS[selectedRange];
   document.getElementById('hourly-chart-title').textContent = 'Average Hourly Distribution \u2014 ' + RANGE_LABELS[selectedRange];
+  document.getElementById('subagent-chart-title').textContent = 'Subagent Tokens by Type \u2014 ' + RANGE_LABELS[selectedRange];
 
   renderStats(totals);
   renderDailyChart(daily);
-  renderHourlyChart(hourlyAgg);
+  const history = rawData.daily_by_model.filter(r => inTool(r.source));
+  const cacheStart = start ?? history[0]?.day;
+  const cacheEnd = end ?? history[history.length - 1]?.day;
+  const writeCost = daily.reduce((sum, d) => sum + d.cache_write_cost, 0);
+  renderCacheHitChart(dailyMap, totals, writeCost, cacheStart, cacheEnd);
+  renderHourlyChart(hourlyAgg, splitPeak);
   renderModelChart(byModel);
   renderProjectChart(byProject);
+  renderSubagentChart(byAgentType);
+  lastFilteredDispatches = filteredDispatches;
+  renderTopDispatches(lastFilteredDispatches);
   lastFilteredSessions = sortSessions(filteredSessions);
   lastByModel = byModel;
   lastByProject = sortProjects(byProject);
@@ -1604,6 +2380,7 @@ function applyFilter() {
   renderSessionsTable(lastFilteredSessions);
   renderModelCostTable(lastByModel);
   renderGroupCostTable(lastByGroup);
+  renderBudgetTable();
   renderProjectCostTable(lastByProject);
   renderProjectBranchCostTable(lastByProjectBranch);
 }
@@ -1616,9 +2393,11 @@ function renderStats(t) {
     { label: 'Turns',          value: fmt(t.turns),                sub: rangeLabel },
     { label: 'Input Tokens',   value: fmt(t.input),                sub: rangeLabel },
     { label: 'Output Tokens',  value: fmt(t.output),               sub: rangeLabel },
+    { label: 'Subagent Tokens', value: selectedTool === 'codex' ? '—' : fmt(t.subagent_tokens || 0),
+      sub: selectedTool === 'codex' ? 'Claude Code only' : 'included in totals' },
     { label: 'Cache Read',     value: fmt(t.cache_read),           sub: 'from prompt cache' },
     { label: 'Cache Creation', value: fmt(t.cache_creation),       sub: 'writes to prompt cache' },
-    { label: 'Est. Cost',      value: fmtCostBig(t.cost),          sub: 'API pricing, May 2026', color: C.green },
+    { label: 'Est. Cost',      value: fmtCostBig(t.cost),          sub: 'API pricing, Dec 2026', color: C.green },
   ];
   document.getElementById('stats-row').innerHTML = stats.map(s => `
     <div class="stat-card">
@@ -1631,31 +2410,34 @@ function renderStats(t) {
 
 // Bucket rows into 24 hours (display-TZ), summing turns + output, and count
 // the unique days in the input so the caller can compute per-day averages.
-function aggregateHourly(rows, tzMode) {
-  const byHour = {};
-  for (let h = 0; h < 24; h++) byHour[h] = { turns: 0, output: 0 };
+function aggregateHourly(rows, tzMode, showPeak = true) {
+  const byHour = Array.from({ length: 24 }, () => ({
+    claude: { turns: 0, output: 0 },
+    codex: { turns: 0, output: 0 },
+  }));
   const days = new Set();
   for (const r of rows) {
-    const displayHour = utcHourToDisplay(r.hour, tzMode);
-    byHour[displayHour].turns  += r.turns  || 0;
-    byHour[displayHour].output += r.output || 0;
+    const displayHour = tzMode === 'utc' ? r.hour : r.local_hour;
+    const bucket = byHour[displayHour][r.source === 'codex' ? 'codex' : 'claude'];
+    bucket.turns += r.turns || 0;
+    bucket.output += r.output || 0;
     if (r.day) days.add(r.day);
   }
   const dayCount = days.size;
-  const hours = [];
-  for (let h = 0; h < 24; h++) {
-    hours.push({
-      hour:       h,
-      avgTurns:   dayCount ? byHour[h].turns  / dayCount : 0,
-      avgOutput:  dayCount ? byHour[h].output / dayCount : 0,
-      totalTurns: byHour[h].turns,
-      peak:       isPeakHour(h, tzMode),
-    });
-  }
+  const hours = byHour.map((byTool, hour) => {
+    const { claude, codex } = byTool;
+    const totalTurns = claude.turns + codex.turns;
+    return {
+      hour, byTool, totalTurns,
+      avgTurns:  dayCount ? totalTurns / dayCount : 0,
+      avgOutput: dayCount ? (claude.output + codex.output) / dayCount : 0,
+      peak:      showPeak && isPeakHour(hour, tzMode),
+    };
+  });
   return { hours, dayCount };
 }
 
-function renderHourlyChart(agg) {
+function renderHourlyChart(agg, splitPeak = false) {
   const dayCountEl = document.getElementById('hourly-day-count');
   dayCountEl.textContent = agg.dayCount
     ? agg.dayCount + ' day' + (agg.dayCount === 1 ? '' : 's') + ' averaged · ' + tzDisplayName(hourlyTZ)
@@ -1706,7 +2488,7 @@ function renderHourlyChart(agg) {
       ]
     },
     options: {
-      responsive: true, maintainAspectRatio: false, resizeDelay: 150,
+      responsive: true, maintainAspectRatio: false,
       interaction: { mode: 'index', intersect: false },
       plugins: {
         legend: { onClick: legendToggle('hourly'), labels: { color: C.axis, usePointStyle: true, boxWidth: 8, boxHeight: 8 } },
@@ -1721,16 +2503,24 @@ function renderHourlyChart(agg) {
               return h.peak ? base + ' · Peak — Anthropic US hours' : base;
             },
             label: (item) => {
-              if (item.dataset.label && item.dataset.label.indexOf('turns') !== -1) {
-                return ' Avg turns: ' + item.parsed.y.toFixed(2);
-              }
-              return ' Avg output: ' + fmt(item.parsed.y);
+              const isTurns = item.dataset.yAxisID === 'y';
+              const format = isTurns ? value => value.toFixed(2) : fmt;
+              const total = (isTurns ? ' Avg turns: ' : ' Avg output: ') + format(item.parsed.y);
+              const hour = agg.hours[item.dataIndex];
+              if (!splitPeak || !hour.peak) return total;
+
+              // Use the chart's day count for both tools so their averages add up.
+              const metric = isTurns ? 'turns' : 'output';
+              const split = Object.entries(hour.byTool).map(([source, usage]) =>
+                '   ' + TOOL_LABELS[source] + ': ' + format(usage[metric] / (agg.dayCount || 1))
+              );
+              return [total, ...split];
             },
           }
         },
       },
       scales: {
-        x: { ticks: { color: C.axis, maxRotation: 0, autoSkip: false, font: { size: 10 } }, grid: { color: C.border } },
+        x: { ticks: { color: C.axis, minRotation: 0, maxRotation: 90, autoSkip: false, font: { size: 10 } }, grid: { color: C.border } },
         y:  { position: 'left',  beginAtZero: true, ticks: { color: C.axis, callback: v => v.toFixed(1) },     grid: { color: C.border }, title: { display: true, text: 'Avg turns / hour',         color: C.axis, font: { size: 11 } } },
         y1: { position: 'right', beginAtZero: true, ticks: { color: C.axis, callback: v => fmt(v) }, grid: { drawOnChartArea: false },   title: { display: true, text: 'Avg output tokens / hour', color: C.axis, font: { size: 11 } } },
       }
@@ -1750,17 +2540,111 @@ function renderDailyChart(daily) {
         { label: 'Output',         hidden: hiddenSeries.daily.has('Output'),         data: daily.map(d => d.output),         backgroundColor: TOKEN_COLORS.output,         hoverBackgroundColor: TOKEN_HOVER.output,         stack: 'io',    yAxisID: 'y1' },
         { label: 'Cache Read',     hidden: hiddenSeries.daily.has('Cache Read'),     data: daily.map(d => d.cache_read),     backgroundColor: TOKEN_COLORS.cache_read,     hoverBackgroundColor: TOKEN_HOVER.cache_read,     stack: 'cache', yAxisID: 'y' },
         { label: 'Cache Creation', hidden: hiddenSeries.daily.has('Cache Creation'), data: daily.map(d => d.cache_creation), backgroundColor: TOKEN_COLORS.cache_creation, hoverBackgroundColor: TOKEN_HOVER.cache_creation, stack: 'cache', yAxisID: 'y' },
+        { type: 'line', label: 'Est. Cost', hidden: hiddenSeries.daily.has('Est. Cost'), data: daily.map(d => d.cost), borderColor: C.accent, backgroundColor: 'transparent', pointBackgroundColor: C.accent, pointRadius: 3, tension: 0.3, yAxisID: 'y2' },
       ]
     },
     options: {
-      responsive: true, maintainAspectRatio: false, resizeDelay: 150,
-      plugins: { legend: { onClick: legendToggle('daily'), labels: { color: C.axis, boxWidth: 12 } } },
+      responsive: true, maintainAspectRatio: false,
+      plugins: {
+        legend: { onClick: legendToggle('daily'), labels: { color: C.axis, boxWidth: 12 } },
+        tooltip: { callbacks: {
+          label: item => item.dataset.label === 'Est. Cost'
+            ? ` Est. Cost: ${fmtCost(item.raw)}`
+            : ` ${item.dataset.label}: ${fmt(item.raw)}`
+        }}
+      },
       scales: {
-        x: { ticks: { color: C.axis, maxTicksLimit: RANGE_TICKS[selectedRange] }, grid: { color: C.border } },
-        y:  { position: 'left',  ticks: { color: C.green, callback: v => fmt(v) }, grid: { color: C.border }, title: { display: true, text: 'Cache', color: C.green } },
-        y1: { position: 'right', ticks: { color: C.blue, callback: v => fmt(v) }, grid: { drawOnChartArea: false },    title: { display: true, text: 'Input / Output', color: C.blue } },
+        x:  { ticks: { color: C.axis, maxTicksLimit: RANGE_TICKS[selectedRange] }, grid: { color: C.border } },
+        y:  { position: 'left',  ticks: { color: C.green,  callback: v => fmt(v) },         grid: { color: C.border },          title: { display: true, text: 'Cache',         color: C.green } },
+        y1: { position: 'right', ticks: { color: C.blue,   callback: v => fmt(v) },         grid: { drawOnChartArea: false },    title: { display: true, text: 'Input / Output', color: C.blue } },
+        y2: { position: 'right', ticks: { color: C.accent, callback: v => '$' + v.toFixed(2) }, grid: { drawOnChartArea: false }, title: { display: true, text: 'Est. Cost', color: C.accent }, offset: true },
       }
     }
+  });
+}
+
+function promptTokens(row) {
+  return row.input + row.cache_creation + row.cache_read;
+}
+
+function cacheHitRate(row) {
+  const tokens = promptTokens(row);
+  return tokens > 0 ? 100 * row.cache_read / tokens : null;
+}
+
+function cacheHitSeries(dailyMap, start, end) {
+  const points = [];
+  if (!start || !end) return points;
+  // Calendar keys are server-local dates. UTC arithmetic steps over them
+  // without browser time zones or DST changing the number of dates.
+  const last = Date.parse(end + 'T00:00:00Z');
+  for (const date = new Date(start + 'T00:00:00Z'); date.getTime() <= last;
+       date.setUTCDate(date.getUTCDate() + 1)) {
+    const day = date.toISOString().slice(0, 10);
+    const row = dailyMap[day];
+    points.push({ day, rate: row ? cacheHitRate(row) : null,
+      tokens: row ? promptTokens(row) : 0, writeCost: row?.cache_write_cost ?? 0 });
+  }
+  return points;
+}
+
+function cacheRateAxis(points) {
+  let low = 100, high = 0;
+  for (const { rate } of points) {
+    if (rate === null) continue;
+    low = Math.min(low, rate);
+    high = Math.max(high, rate);
+  }
+  // Leave at least five percentage points visible around tight clusters.
+  const max = Math.min(100, Math.max(5, Math.ceil(high + 1)));
+  const min = Math.max(0, Math.min(max - 5, Math.floor(low - 1)));
+  // Let Chart.js choose a whole-number step that fits the tick limit.
+  return { min, max, ticks: { color: C.text, precision: 0, maxTicksLimit: 6, callback: value => value + '%' } };
+}
+
+function renderCacheHitChart(dailyMap, totals, writeCost, start, end) {
+  const percent = value => value === null ? '—' : value.toFixed(1) + '%';
+  const writeShare = totals.cost > 0 && writeCost >= 0 && writeCost <= totals.cost
+    ? 100 * (writeCost / totals.cost) : null;
+  document.getElementById('cache-range-hit-rate').textContent = percent(cacheHitRate(totals));
+  document.getElementById('cache-write-share').textContent = percent(writeShare);
+
+  if (charts.cache) charts.cache.destroy();
+  charts.cache = null;
+  const points = cacheHitSeries(dailyMap, start, end);
+  const wrap = document.getElementById('cache-chart-wrap');
+  wrap.hidden = points.length < 2 || !points.some(p => p.rate !== null);
+  if (wrap.hidden) return;
+
+  charts.cache = new Chart(document.getElementById('chart-cache').getContext('2d'), {
+    type: 'line',
+    data: {
+      labels: points.map(p => p.day),
+      datasets: [{
+        data: points.map(p => p.rate), borderColor: C.green, pointBackgroundColor: C.green,
+        borderWidth: 2, pointRadius: 2, pointHitRadius: 8, spanGaps: false,
+      }],
+    },
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      interaction: { mode: 'index', intersect: false },
+      plugins: {
+        legend: { display: false },
+        tooltip: { callbacks: { label: item => {
+          const point = points[item.dataIndex];
+          return [
+            ` Hit rate: ${percent(point.rate)}`,
+            ` Prompt tokens: ${point.tokens.toLocaleString()}`,
+            ` Cache-write cost: ${fmtCost(point.writeCost)}`,
+          ];
+        } } },
+      },
+      scales: {
+        x: { ticks: { color: C.text, maxTicksLimit: RANGE_TICKS[selectedRange], maxRotation: 0 }, grid: { color: C.border } },
+        y: { ...cacheRateAxis(points),
+          grid: { color: C.border }, border: { display: false } },
+      },
+    },
   });
 }
 
@@ -1775,7 +2659,7 @@ function renderModelChart(byModel) {
       datasets: [{ data: byModel.map(m => m.input + m.output), backgroundColor: MODEL_COLORS, hoverBackgroundColor: MODEL_COLORS, hoverOffset: 8, borderWidth: 2, borderColor: C.card, hoverBorderColor: C.card }]
     },
     options: {
-      responsive: true, maintainAspectRatio: false, resizeDelay: 150,
+      responsive: true, maintainAspectRatio: false,
       plugins: {
         legend: {
           position: 'bottom',
@@ -1800,7 +2684,14 @@ function renderModelChart(byModel) {
 }
 
 function renderProjectChart(byProject) {
-  const top = byProject.slice(0, 10);
+  const projects = new Map();
+  for (const row of byProject) {
+    if (!projects.has(row.project)) projects.set(row.project, { project: row.project, input: 0, output: 0 });
+    const project = projects.get(row.project);
+    project.input += row.input;
+    project.output += row.output;
+  }
+  const top = [...projects.values()].sort((a, b) => (b.input + b.output) - (a.input + a.output)).slice(0, 10);
   const ctx = document.getElementById('chart-project').getContext('2d');
   if (charts.project) charts.project.destroy();
   if (!top.length) { charts.project = null; return; }
@@ -1814,7 +2705,7 @@ function renderProjectChart(byProject) {
       ]
     },
     options: {
-      indexAxis: 'y', responsive: true, maintainAspectRatio: false, resizeDelay: 150,
+      indexAxis: 'y', responsive: true, maintainAspectRatio: false,
       plugins: { legend: { onClick: legendToggle('project'), labels: { color: C.axis, boxWidth: 12 } } },
       scales: {
         x: { ticks: { color: C.axis, callback: v => fmt(v) }, grid: { color: C.border } },
@@ -1822,6 +2713,75 @@ function renderProjectChart(byProject) {
       }
     }
   });
+}
+
+function renderSubagentChart(byType) {
+  const ctx = document.getElementById('chart-subagent').getContext('2d');
+  if (charts.subagent) charts.subagent.destroy();
+  if (!byType.length) { charts.subagent = null; return; }
+  charts.subagent = new Chart(ctx, {
+    type: 'bar',
+    data: {
+      labels: byType.map(t => t.agent_type),
+      datasets: [
+        { label: 'Input',          hidden: hiddenSeries.subagent.has('Input'),          data: byType.map(t => t.input),          backgroundColor: TOKEN_COLORS.input,          hoverBackgroundColor: TOKEN_HOVER.input,          stack: 'tokens' },
+        { label: 'Output',         hidden: hiddenSeries.subagent.has('Output'),         data: byType.map(t => t.output),         backgroundColor: TOKEN_COLORS.output,         hoverBackgroundColor: TOKEN_HOVER.output,         stack: 'tokens' },
+        { label: 'Cache Read',     hidden: hiddenSeries.subagent.has('Cache Read'),     data: byType.map(t => t.cache_read),     backgroundColor: TOKEN_COLORS.cache_read,     hoverBackgroundColor: TOKEN_HOVER.cache_read,     stack: 'tokens' },
+        { label: 'Cache Creation', hidden: hiddenSeries.subagent.has('Cache Creation'), data: byType.map(t => t.cache_creation), backgroundColor: TOKEN_COLORS.cache_creation, hoverBackgroundColor: TOKEN_HOVER.cache_creation, stack: 'tokens' },
+      ]
+    },
+    options: {
+      indexAxis: 'y', responsive: true, maintainAspectRatio: false,
+      plugins: {
+        legend: { onClick: legendToggle('subagent'), labels: { color: C.axis, boxWidth: 12 } },
+        tooltip: { callbacks: {
+          label: ctx => ` ${ctx.dataset.label}: ${fmt(ctx.raw)}`,
+          footer: items => {
+            const total = items.reduce((s, it) => s + it.raw, 0);
+            const row = byType[items[0].dataIndex];
+            return ` Total: ${fmt(total)} · ${row.turns} turns`;
+          }
+        } }
+      },
+      scales: {
+        x: { stacked: true, ticks: { color: C.axis, callback: v => fmt(v) }, grid: { color: C.border } },
+        y: { stacked: true, ticks: { color: C.axis, font: { size: 11 } }, grid: { color: C.border } },
+      }
+    }
+  });
+}
+
+function renderTopDispatches(rows) {
+  const body = document.getElementById('dispatches-body');
+  if (!rows.length) {
+    body.innerHTML = '<tr><td colspan="11" class="muted" style="text-align:center;padding:24px">No subagent dispatches in selected range.</td></tr>';
+    renderTableToggle('dispatches-foot', 0, dispatchesLimit, 'lessDispatchRows', 'moreDispatchRows', 'exportDispatchesCSV');
+    return;
+  }
+  const shown = rows.slice(0, shownCount(dispatchesLimit, rows.length));
+  body.innerHTML = shown.map(d => {
+    const tokensTotal = d.input + d.output + d.cache_read + d.cache_creation;
+    const cost = rowCost(d);
+    const costCell = isBillable(d.model, d.source)
+      ? `<td class="cost">${fmtCost(cost)}</td>`
+      : `<td class="cost-na">n/a</td>`;
+    const col = colorForAgentType(d.agent_type);
+    const typeStyle = `background:${col}22;color:${col};border:1px solid ${col}44`;
+    return `<tr>
+      <td><span class="model-tag" style="${typeStyle}">${esc(d.agent_type)}</span></td>
+      <td class="muted">${esc(d.start || '—')}</td>
+      <td><span class="model-tag">${esc(d.model)}</span></td>
+      <td class="num">${d.turns}</td>
+      <td class="num">${esc(d.tool_uses ?? '—')}</td>
+      <td class="muted">${fmtDuration(d.duration_ms)}</td>
+      <td class="num">${fmt(d.input)}</td>
+      <td class="num">${fmt(d.output)}</td>
+      <td class="num">${fmt(d.cache_read)}</td>
+      <td class="num"><strong>${fmt(tokensTotal)}</strong></td>
+      ${costCell}
+    </tr>`;
+  }).join('');
+  renderTableToggle('dispatches-foot', rows.length, dispatchesLimit, 'lessDispatchRows', 'moreDispatchRows', 'exportDispatchesCSV');
 }
 
 // Fills a table card's footer with the row-reveal control. Three states:
@@ -1834,7 +2794,7 @@ function renderProjectChart(byProject) {
 function renderTableToggle(footId, total, limit, lessName, moreName, csvName) {
   const foot = document.getElementById(footId);
   if (!foot) return;
-  if (total <= TABLE_STEPS[0]) { foot.innerHTML = ''; return; }
+  if (total <= PAGINATE_THRESHOLD) { foot.innerHTML = ''; return; }
   const less = '<button class="show-more-btn" onclick="' + lessName + '()">Show less ▴</button>';
   const more = '<button class="show-more-btn" onclick="' + moreName + '()">Show more ▾</button>';
   let html;
@@ -1856,8 +2816,8 @@ function scrollTableToTop(bodyId) {
   if (card) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
-// "Show more" advances one step (capped at TABLE_MAX); "Show less" resets to 10
-// and scrolls back to the top of that table.
+// "Show more" advances one step (capped at TABLE_MAX); "Show less" resets to the
+// first step and scrolls back to the top of that table.
 function moreModelRows()   { modelLimit    = nextTableLimit(modelLimit,    lastByModel.length);        renderModelCostTable(lastByModel); }
 function lessModelRows()   { modelLimit    = TABLE_STEPS[0]; renderModelCostTable(lastByModel);            scrollTableToTop('model-cost-body'); }
 function moreSessionRows() { sessionsLimit = nextTableLimit(sessionsLimit, lastFilteredSessions.length); renderSessionsTable(lastFilteredSessions); }
@@ -1866,17 +2826,24 @@ function moreProjectRows() { projectLimit  = nextTableLimit(projectLimit,  lastB
 function lessProjectRows() { projectLimit  = TABLE_STEPS[0]; renderProjectCostTable(lastByProject);        scrollTableToTop('project-cost-body'); }
 function moreBranchRows()  { branchLimit   = nextTableLimit(branchLimit,   lastByProjectBranch.length); renderProjectBranchCostTable(lastByProjectBranch); }
 function lessBranchRows()  { branchLimit   = TABLE_STEPS[0]; renderProjectBranchCostTable(lastByProjectBranch); scrollTableToTop('project-branch-cost-body'); }
+function moreDispatchRows(){ dispatchesLimit = nextTableLimit(dispatchesLimit, lastFilteredDispatches.length); renderTopDispatches(lastFilteredDispatches); }
+function lessDispatchRows(){ dispatchesLimit = TABLE_STEPS[0]; renderTopDispatches(lastFilteredDispatches);            scrollTableToTop('dispatches-body'); }
 
 function renderSessionsTable(sessions) {
-  const shown = sessions.slice(0, sessionsLimit);
+  const shown = sessions.slice(0, shownCount(sessionsLimit, sessions.length));
   document.getElementById('sessions-body').innerHTML = shown.map(s => {
-    const cost = calcCost(s.model, s.input, s.output, s.cache_read, s.cache_creation);
-    const costCell = isBillable(s.model)
+    const cost = sessionCost(s);
+    const costCell = sessionIsBillable(s)
       ? `<td class="cost">${fmtCost(cost)}</td>`
       : `<td class="cost-na">n/a</td>`;
+    const titleCell = s.topic
+      ? `<td class="topic-cell" title="${esc(s.topic)}">${esc(s.topic)}</td>`
+      : `<td class="topic-cell"><span class="untitled">Untitled</span></td>`;
     return `<tr>
-      <td class="muted" style="font-family:monospace">${esc(s.session_id)}&hellip;</td>
+      <td class="muted" style="font-family:monospace">${esc(s.session_id.slice(0, 8))}&hellip;</td>
+      ${toolCell(s)}
       <td>${esc(s.project)}</td>
+      ${titleCell}
       <td class="muted">${esc(s.last)}</td>
       <td class="muted">${esc(s.duration_min)}m</td>
       <td><span class="model-tag">${esc(s.model)}</span></td>
@@ -1887,6 +2854,11 @@ function renderSessionsTable(sessions) {
     </tr>`;
   }).join('');
   renderTableToggle('sessions-foot', sessions.length, sessionsLimit, 'lessSessionRows', 'moreSessionRows', 'exportSessionsCSV');
+}
+
+function toolCell(row) {
+  return rawData?.codex_models?.length
+    ? `<td class="tool-column">${TOOL_LABELS[row.source || 'claude']}</td>` : '';
 }
 
 function setModelSort(col) {
@@ -1910,8 +2882,8 @@ function sortModels(byModel) {
   return [...byModel].sort((a, b) => {
     let av, bv;
     if (modelSortCol === 'cost') {
-      av = calcCost(a.model, a.input, a.output, a.cache_read, a.cache_creation);
-      bv = calcCost(b.model, b.input, b.output, b.cache_read, b.cache_creation);
+      av = a.cost;
+      bv = b.cost;
     } else {
       av = a[modelSortCol] ?? 0;
       bv = b[modelSortCol] ?? 0;
@@ -1924,11 +2896,10 @@ function sortModels(byModel) {
 
 function renderModelCostTable(byModel) {
   const sorted = sortModels(byModel);
-  const shown = sorted.slice(0, modelLimit);
+  const shown = sorted.slice(0, shownCount(modelLimit, sorted.length));
   document.getElementById('model-cost-body').innerHTML = shown.map(m => {
-    const cost = calcCost(m.model, m.input, m.output, m.cache_read, m.cache_creation);
-    const costCell = isBillable(m.model)
-      ? `<td class="cost">${fmtCost(cost)}</td>`
+    const costCell = m.billable
+      ? `<td class="cost">${fmtCost(m.cost)}</td>`
       : `<td class="cost-na">n/a</td>`;
     return `<tr>
       <td><span class="model-tag">${esc(m.model)}</span></td>
@@ -1971,206 +2942,19 @@ function sortProjects(byProject) {
   });
 }
 
-// ── Project groups: render + editor ───────────────────────────────────────
-function renderGroupCostTable(byGroup) {
-  const emptyEl = document.getElementById('group-cost-empty');
-  const tableEl = document.getElementById('group-cost-table');
-  if (!byGroup.length) {
-    emptyEl.style.display = '';
-    tableEl.style.display = 'none';
-    document.getElementById('group-cost-body').innerHTML = '';
-    return;
-  }
-  emptyEl.style.display = 'none';
-  tableEl.style.display = '';
-  document.getElementById('group-cost-body').innerHTML = byGroup.map(g => {
-    const projList = g.projects.length
-      ? g.projects.map(esc).join(', ')
-      : '<span class="muted">no projects</span>';
-    const real = g._has_real
-      ? `<span class="real-cost">${fmtCost(g.real_cost)}</span>`
-      : `<span class="cost-na">n/a</span>`;
-    return `<tr>
-      <td><strong>${esc(g.name)}</strong></td>
-      <td class="group-projects-cell" title="${esc(g.projects.join(', '))}">${projList}</td>
-      <td class="num">${g.sessions}</td>
-      <td class="num">${fmt(g.turns)}</td>
-      <td class="num">${fmt(g.input)}</td>
-      <td class="num">${fmt(g.output)}</td>
-      <td class="cost">${fmtCost(g.cost)}</td>
-      <td>${real}</td>
-      <td><div class="group-actions">
-        <button class="export-btn" onclick="openGroupEditor('${g.id}')">Edit</button>
-        <button class="export-btn" onclick="deleteGroup('${g.id}')">Delete</button>
-      </div></td>
-    </tr>`;
-  }).join('');
-}
-
-// ── Invoices: render + editor ─────────────────────────────────────────────
-function renderInvoiceList() {
-  const list = document.getElementById('invoice-list');
-  const empty = document.getElementById('invoice-empty');
-  // Show only the invoices that feed the current view's Real Cost
-  const scoped = invoicesInScope();
-  if (!scoped.length) {
-    if (currentPlan) {
-      empty.style.display = 'none';
-    } else {
-      empty.style.display = '';
-    }
-    list.innerHTML = '';
-    return;
-  }
-  empty.style.display = 'none';
-  const sorted = scoped.slice().sort((a, b) => (b.date || '').localeCompare(a.date || ''));
-  list.innerHTML = sorted.map(inv => `<div class="invoice-row">
-    <span class="num">${esc(inv.date)}</span>
-    <span class="inv-amount">$${inv.amount.toFixed(2)}</span>
-    <button class="inv-delete" onclick="deleteInvoice('${inv.id}')" title="Delete">&times;</button>
-  </div>`).join('');
-}
-
-function openInvoiceEditor() {
-  document.getElementById('invoice-modal-title').textContent = 'Add Invoice';
-  document.getElementById('invoice-date-input').value = '';
-  document.getElementById('invoice-amount-input').value = '';
-  document.getElementById('invoice-modal-error').textContent = '';
-  document.getElementById('invoice-modal').classList.add('open');
-  setTimeout(() => document.getElementById('invoice-date-input').focus(), 0);
-}
-function closeInvoiceEditor() {
-  document.getElementById('invoice-modal').classList.remove('open');
-}
-function saveInvoiceFromEditor() {
-  const date = document.getElementById('invoice-date-input').value.trim();
-  const amountStr = document.getElementById('invoice-amount-input').value.trim();
-  const errEl = document.getElementById('invoice-modal-error');
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) { errEl.textContent = 'Please pick a valid date.'; return; }
-  const amount = parseFloat(amountStr);
-  if (!isFinite(amount) || amount <= 0) { errEl.textContent = 'Amount must be a positive number.'; return; }
-  // Tag with the account being viewed, so each account's bills stay its own
-  invoices.push({ id: genInvoiceId(), date, amount, account: selectedAccount });
-  saveInvoices();
-  closeInvoiceEditor();
-  renderInvoiceList();
-  applyFilter();
-}
-function deleteInvoice(id) {
-  const inv = invoices.find(x => x.id === id);
-  if (!inv) return;
-  if (!confirm('Delete invoice ' + inv.date + ' ($' + inv.amount.toFixed(2) + ')?')) return;
-  invoices = invoices.filter(x => x.id !== id);
-  saveInvoices();
-  renderInvoiceList();
-  applyFilter();
-}
-
-function openGroupEditor(groupId) {
-  editingGroupId = groupId || null;
-  const existing = editingGroupId
-    ? projectGroups.find(g => g.id === editingGroupId)
-    : null;
-  document.getElementById('group-modal-title').textContent = existing ? 'Edit Group' : 'New Group';
-  document.getElementById('group-name-input').value = existing ? existing.name : '';
-  document.getElementById('group-modal-error').textContent = '';
-
-  const taken = projectToGroupMap(editingGroupId);
-  const selected = new Set(existing ? existing.projects : []);
-  const projects = allKnownProjects();
-  const listEl = document.getElementById('modal-projects');
-  if (!projects.length) {
-    listEl.innerHTML = '<div class="proj-row muted">No projects found yet. Scan first.</div>';
-  } else {
-    listEl.innerHTML = projects.map(name => {
-      const owner = taken[name];
-      const isTaken = !!owner;
-      const checked = selected.has(name) ? 'checked' : '';
-      const disabled = isTaken ? 'disabled' : '';
-      const tag = isTaken ? `<span class="taken-tag">in: ${esc(owner.name)}</span>` : '';
-      const cls = isTaken ? 'proj-row disabled' : 'proj-row';
-      return `<label class="${cls}">
-        <input type="checkbox" value="${esc(name)}" ${checked} ${disabled} />
-        <span>${esc(name)}</span>
-        ${tag}
-      </label>`;
-    }).join('');
-  }
-  document.getElementById('group-modal').classList.add('open');
-  setTimeout(() => document.getElementById('group-name-input').focus(), 0);
-}
-
-function closeGroupEditor() {
-  document.getElementById('group-modal').classList.remove('open');
-  editingGroupId = null;
-}
-
-function saveGroupFromEditor() {
-  const name = document.getElementById('group-name-input').value.trim();
-  const errEl = document.getElementById('group-modal-error');
-  if (!name) { errEl.textContent = 'Group name is required.'; return; }
-  const dup = projectGroups.find(g => g.name.toLowerCase() === name.toLowerCase() && g.id !== editingGroupId);
-  if (dup) { errEl.textContent = 'A group with this name already exists.'; return; }
-  const checks = document.querySelectorAll('#modal-projects input[type=checkbox]:not([disabled]):checked');
-  const selected = Array.from(checks).map(c => c.value);
-  if (editingGroupId) {
-    const g = projectGroups.find(x => x.id === editingGroupId);
-    if (g) { g.name = name; g.projects = selected; }
-  } else {
-    projectGroups.push({ id: genGroupId(), name, projects: selected });
-  }
-  saveGroups();
-  closeGroupEditor();
-  applyFilter();
-}
-
-function deleteGroup(id) {
-  const g = projectGroups.find(x => x.id === id);
-  if (!g) return;
-  if (!confirm('Delete group "' + g.name + '"? Projects are not affected.')) return;
-  projectGroups = projectGroups.filter(x => x.id !== id);
-  saveGroups();
-  applyFilter();
-}
-
-function exportGroupsCSV() {
-  const header = ['Group', 'Project', 'Sessions', 'Turns', 'Input', 'Output', 'Cache Read', 'Cache Creation', 'Est. Cost', 'Real Cost'];
-  const rows = [];
-  const idx = {};
-  for (const p of lastByProject) idx[p.project] = p;
-  const real = (x) => x._has_real ? x.real_cost.toFixed(4) : '';
-  for (const g of projectGroups) {
-    const t = lastByGroup.find(x => x.id === g.id);
-    if (t) {
-      rows.push([g.name, '(total)', t.sessions, t.turns, t.input, t.output, t.cache_read, t.cache_creation, t.cost.toFixed(4), real(t)]);
-    }
-    for (const name of g.projects) {
-      const p = idx[name];
-      if (p) {
-        rows.push([g.name, name, p.sessions, p.turns, p.input, p.output, p.cache_read, p.cache_creation, p.cost.toFixed(4), real(p)]);
-      } else {
-        rows.push([g.name, name, 0, 0, 0, 0, 0, 0, '0.0000', '']);
-      }
-    }
-  }
-  downloadCSV('groups', header, rows);
-}
-
 function renderProjectCostTable(byProject) {
   const sorted = sortProjects(byProject);
-  const shown = sorted.slice(0, projectLimit);
+  const shown = sorted.slice(0, shownCount(projectLimit, sorted.length));
   document.getElementById('project-cost-body').innerHTML = shown.map(p => {
-    const real = p._has_real
-      ? `<span class="real-cost">${fmtCost(p.real_cost)}</span>`
-      : `<span class="cost-na">n/a</span>`;
     return `<tr>
       <td>${esc(p.project)}</td>
+      ${toolCell(p)}
       <td class="num">${p.sessions}</td>
       <td class="num">${fmt(p.turns)}</td>
       <td class="num">${fmt(p.input)}</td>
       <td class="num">${fmt(p.output)}</td>
       <td class="cost">${fmtCost(p.cost)}</td>
-      <td>${real}</td>
+      ${realCostCell(p)}
     </tr>`;
   }).join('');
   renderTableToggle('project-cost-foot', sorted.length, projectLimit, 'lessProjectRows', 'moreProjectRows', 'exportProjectsCSV');
@@ -2195,25 +2979,28 @@ function updateProjectBranchSortIcons() {
 }
 
 function sortProjectBranch(rows) {
+  // Sort by the selected column (default: cost desc), consistent with the Cost by
+  // Model / Cost by Project tables. Project name is only a stable tiebreaker when
+  // the sorted column ties, so a project's branches stay grouped & deterministic
+  // without overriding the primary order.
   return [...rows].sort((a, b) => {
-    const pa = (a.project || '').toLowerCase();
-    const pb = (b.project || '').toLowerCase();
-    if (pa < pb) return -1;
-    if (pa > pb) return 1;
     const av = a[branchSortCol] ?? 0;
     const bv = b[branchSortCol] ?? 0;
     if (av < bv) return branchSortDir === 'desc' ? 1 : -1;
     if (av > bv) return branchSortDir === 'desc' ? -1 : 1;
-    return 0;
+    const pa = (a.project || '').toLowerCase();
+    const pb = (b.project || '').toLowerCase();
+    return pa < pb ? -1 : pa > pb ? 1 : 0;
   });
 }
 
 function renderProjectBranchCostTable(rows) {
   const sorted = sortProjectBranch(rows);
-  const shown = sorted.slice(0, branchLimit);
+  const shown = sorted.slice(0, shownCount(branchLimit, sorted.length));
   document.getElementById('project-branch-cost-body').innerHTML = shown.map(pb => {
     return `<tr>
       <td>${esc(pb.project)}</td>
+      ${toolCell(pb)}
       <td class="muted" style="font-family:monospace">${esc(pb.branch || '\u2014')}</td>
       <td class="num">${pb.sessions}</td>
       <td class="num">${fmt(pb.turns)}</td>
@@ -2256,40 +3043,54 @@ function downloadCSV(reportType, header, rows) {
 function exportModelCSV() {
   const header = ['Model', 'Turns', 'Input', 'Output', 'Cache Read', 'Cache Creation', 'Est. Cost'];
   const rows = sortModels(lastByModel).map(m => {
-    const cost = calcCost(m.model, m.input, m.output, m.cache_read, m.cache_creation);
-    return [m.model, m.turns, m.input, m.output, m.cache_read, m.cache_creation, cost.toFixed(4)];
+    return [m.model, m.turns, m.input, m.output, m.cache_read, m.cache_creation, m.cost.toFixed(4)];
   });
   downloadCSV('cost_by_model', header, rows);
 }
 
+function exportTool(source, heading = false) {
+  return rawData?.codex_models?.length ? [heading ? 'Tool' : TOOL_LABELS[source || 'claude']] : [];
+}
+
 function exportSessionsCSV() {
-  const header = ['Session', 'Project', 'Last Active', 'Duration (min)', 'Model', 'Turns', 'Input', 'Output', 'Cache Read', 'Cache Creation', 'Est. Cost'];
+  const header = ['Session', ...exportTool(null, true), 'Project', 'Title', 'Last Active', 'Duration (min)', 'Model', 'Turns', 'Input', 'Output', 'Cache Read', 'Cache Creation', 'Est. Cost'];
   const rows = lastFilteredSessions.map(s => {
-    const cost = calcCost(s.model, s.input, s.output, s.cache_read, s.cache_creation);
-    return [s.session_id, s.project, s.last, s.duration_min, s.model, s.turns, s.input, s.output, s.cache_read, s.cache_creation, cost.toFixed(4)];
+    const cost = sessionCost(s);
+    return [s.session_id, ...exportTool(s.source), s.project, s.topic, s.last, s.duration_min, s.model, s.turns, s.input, s.output, s.cache_read, s.cache_creation, cost.toFixed(4)];
   });
   downloadCSV('sessions', header, rows);
 }
 
 function exportProjectsCSV() {
-  const header = ['Project', 'Sessions', 'Turns', 'Input', 'Output', 'Cache Read', 'Cache Creation', 'Est. Cost', 'Real Cost'];
+  const header = ['Project', ...exportTool(null, true), 'Sessions', 'Turns', 'Input', 'Output', 'Cache Read', 'Cache Creation', 'Est. Cost', 'Real Cost'];
   const rows = lastByProject.map(p => {
-    const real = p._has_real ? p.real_cost.toFixed(4) : '';
-    return [p.project, p.sessions, p.turns, p.input, p.output, p.cache_read, p.cache_creation, p.cost.toFixed(4), real];
+    const real = p.real_cost != null ? p.real_cost.toFixed(4) : '';
+    return [p.project, ...exportTool(p.source), p.sessions, p.turns, p.input, p.output, p.cache_read, p.cache_creation, p.cost.toFixed(4), real];
   });
   downloadCSV('projects', header, rows);
 }
 
 function exportProjectBranchCSV() {
-  const header = ['Project', 'Branch', 'Sessions', 'Turns', 'Input', 'Output', 'Cache Read', 'Cache Creation', 'Est. Cost'];
+  const header = ['Project', ...exportTool(null, true), 'Branch', 'Sessions', 'Turns', 'Input', 'Output', 'Cache Read', 'Cache Creation', 'Est. Cost'];
   const rows = lastByProjectBranch.map(pb => {
-    return [pb.project, pb.branch, pb.sessions, pb.turns, pb.input, pb.output, pb.cache_read, pb.cache_creation, pb.cost.toFixed(4)];
+    return [pb.project, ...exportTool(pb.source), pb.branch, pb.sessions, pb.turns, pb.input, pb.output, pb.cache_read, pb.cache_creation, pb.cost.toFixed(4)];
   });
   downloadCSV('projects_by_branch', header, rows);
 }
 
+function exportDispatchesCSV() {
+  const header = ['Type', 'Agent ID', 'Started', 'Model', 'Turns', 'Tool Uses', 'Duration (ms)', 'Input', 'Output', 'Cache Read', 'Cache Creation', 'Total Tokens', 'Est. Cost', 'Status'];
+  const rows = lastFilteredDispatches.map(d => {
+    const total = d.input + d.output + d.cache_read + d.cache_creation;
+    const cost = rowCost(d);
+    return [d.agent_type, d.agent_id, d.start, d.model, d.turns,
+            d.tool_uses != null ? d.tool_uses : '', d.duration_ms != null ? d.duration_ms : '',
+            d.input, d.output, d.cache_read, d.cache_creation, total, cost.toFixed(4), d.status || ''];
+  });
+  downloadCSV('subagent_dispatches', header, rows);
+}
+
 // ── Rescan ────────────────────────────────────────────────────────────────
-// Incremental: picks up new activity, never removes existing history.
 async function triggerRescan() {
   const btn = document.getElementById('rescan-btn');
   btn.disabled = true;
@@ -2298,7 +3099,9 @@ async function triggerRescan() {
     const resp = await fetch('/api/rescan', { method: 'POST' });
     const d = await resp.json();
     if (d.error) throw new Error(d.error);
-    btn.textContent = '\u21bb Rescan (' + d.new + ' new, ' + d.updated + ' updated)';
+    btn.textContent = d.busy
+      ? '\u21bb Rescan (already scanning)'
+      : '\u21bb Rescan (' + d.new + ' new, ' + d.updated + ' updated)';
     await loadData();
   } catch(e) {
     btn.textContent = '\u21bb Rescan (error)';
@@ -2320,22 +3123,20 @@ async function triggerRebuild() {
     alert('Could not read the database status, so the rebuild was cancelled.');
     return;
   }
-
-  // Exact counts, not fmt()'s abbreviations \u2014 "26,746" lands where "26.7K" doesn't
+  // Exact counts, not fmt()'s abbreviations
   const n = v => (v || 0).toLocaleString();
   const missing = status.missing_source_files || 0;
   let warning = 'Rebuild the database from scratch?\n\n' +
     'Currently stored: ' + n(status.turns) + ' turns across ' + n(status.sessions) + ' sessions.\n';
   if (missing > 0) {
     warning += '\n\u26a0 ' + n(missing) + ' of ' + n(status.source_files) +
-      ' source transcripts no longer exist on disk. Claude Code has pruned them, ' +
+      ' source transcripts no longer exist on disk. They have been pruned, ' +
       'so any history that came only from those files CANNOT be rebuilt and will be lost.\n';
   } else {
     warning += '\nAll ' + n(status.source_files) + ' source transcripts are still on disk.\n';
   }
   warning += '\nA timestamped backup is saved next to the database first.\n\n' +
-    'Only a rebuild fixes genuinely wrong data \u2014 for stale data, use Rescan instead.';
-
+    'Only a rebuild fixes genuinely wrong data. For stale data, use Rescan instead.';
   if (!confirm(warning)) return;
 
   btn.disabled = true;
@@ -2344,12 +3145,14 @@ async function triggerRebuild() {
     const resp = await fetch('/api/rebuild', { method: 'POST' });
     const d = await resp.json();
     if (d.error) throw new Error(d.error);
-    btn.textContent = 'Rebuilt';
-    await loadData();
-    if (d.turns_lost > 0) {
-      alert('Rebuild complete.\n\n' + n(d.turns_lost) + ' turns could not be reconstructed ' +
-            '(their transcripts were already pruned).\n\nThe previous database was backed up to:\n' +
-            d.backup);
+    if (d.busy) { btn.textContent = 'Busy, try again'; }
+    else {
+      btn.textContent = 'Rebuilt';
+      await loadData();
+      if (d.turns_lost > 0) {
+        alert('Rebuild complete.\n\n' + n(d.turns_lost) + ' turns could not be reconstructed ' +
+              '(their transcripts were already pruned).\n\nThe previous database was backed up to:\n' + d.backup);
+      }
     }
   } catch(e) {
     btn.textContent = 'Rebuild failed';
@@ -2359,65 +3162,326 @@ async function triggerRebuild() {
 }
 
 // ── Data loading ───────────────────────────────────────────────────────────
-async function loadData() {
+let lastLoad = 0;
+let appliedLoad = 0;
+let rangeLoad = 0;
+let loadRetryTimer = null;
+let lastAccountsKey = null;
+async function loadData(forRange = false) {
+  clearTimeout(loadRetryTimer);
+  loadRetryTimer = null;
+  const load = ++lastLoad;
+  if (forRange) rangeLoad = load;
   try {
     const resp = await fetch('/api/data');
     const d = await resp.json();
-    if (d.error) {
-      document.body.innerHTML = '<div style="padding:40px;color:#C74E39">' + esc(d.error) + '</div>';
-      return;
+    // A selected range needs a snapshot requested after the selection. An
+    // older response must also never overwrite a snapshot already rendered.
+    if (load < Math.max(rangeLoad, appliedLoad)) return;
+    if (d.error || !d.generated_at) {
+      throw new Error(d.error || 'Waiting for server time');
     }
-    const refreshNote = rangeIncludesToday(selectedRange) ? '<br>Auto-refresh in 30s' : '';
-    document.getElementById('meta').innerHTML = 'Updated: ' + esc(d.generated_at) + refreshNote;
-
+    clearTimeout(loadRetryTimer);
+    loadRetryTimer = null;
     const isFirstLoad = rawData === null;
+    const codexModelsChanged = JSON.stringify(d.codex_models) !== JSON.stringify(rawData?.codex_models);
     rawData = d;
+    appliedLoad = load;
+    scheduleAutoRefresh();
 
     if (isFirstLoad) {
-      // Restore range from URL, mark active button
-      selectedRange = readURLRange();
-      document.querySelectorAll('#range-buttons .range-btn').forEach(btn =>
-        btn.classList.toggle('active', btn.dataset.range === selectedRange)
-      );
-      // Restore account selection and build its switcher
-      selectedAccount = readURLAccount(d.all_accounts || []);
-      buildAccountUI(d.all_accounts || []);
       // Mark default TZ button active
       document.querySelectorAll('.tz-btn').forEach(btn =>
         btn.classList.toggle('active', btn.dataset.tz === hourlyTZ)
       );
-      // Build model filter (reads URL for model selection too)
-      buildFilterUI(d.all_models);
       updateSortIcons();
       updateModelSortIcons();
       updateProjectSortIcons();
       updateProjectBranchSortIcons();
       renderPlanChip();
-      renderInvoiceList();
       setBudgetView('week');
       refreshBudgetInputs();
-      renderBudgetTable();
-      if (!currentPlan && invoices.length === 0) {
-        setTimeout(() => openPlanEditor(true), 400);
-      }
+      if (!currentPlan && invoices.length === 0) openPlanEditor();
+    }
+    // Accounts can appear after a scan, so rebuild the switcher whenever the set changes
+    const accountsKey = JSON.stringify(d.all_accounts || []);
+    if (accountsKey !== lastAccountsKey) {
+      lastAccountsKey = accountsKey;
+      if (isFirstLoad) selectedAccount = readURLAccount(d.all_accounts || []);
+      buildAccountUI(d.all_accounts || []);
+      renderInvoiceList();
+    }
+    const hasCodex = Boolean(d.codex_models?.length);
+    if (!hasCodex && selectedTool !== 'all') {
+      selectedTool = 'all';
+      document.getElementById('tool-select').value = selectedTool;
+    }
+    document.getElementById('tool-filter').hidden = !hasCodex;
+    document.querySelectorAll('th.tool-column').forEach(el => el.hidden = !hasCodex);
+    if (isFirstLoad || codexModelsChanged || d.all_models.length !== allModelsList.length ||
+        d.all_models.some(model => !allModelsList.includes(model))) {
+      buildFilterUI(d.all_models);
     }
 
     applyFilter();
   } catch(e) {
-    console.error(e);
+    if (load !== lastLoad) return;
+    const needsSnapshot = rawData === null || appliedLoad < rangeLoad;
+    const retrying = needsSnapshot || rangeIncludesToday(selectedRange);
+    const meta = document.getElementById('meta');
+    if (meta) meta.innerHTML = esc(e.message) + (retrying ? ' — retrying…' : '');
+    // A selected range still needs its first snapshot, even when it never polls.
+    if (needsSnapshot) loadRetryTimer = setTimeout(loadData, 3000);
   }
 }
 
 let autoRefreshTimer = null;
+let autoRescanInFlight = false;
+async function autoRefreshTick() {
+  if (!autoRescanInFlight) {
+    autoRescanInFlight = true;
+    try {
+      await fetch('/api/rescan', { method: 'POST' });
+    } catch (e) {
+      console.error(e);
+    } finally {
+      autoRescanInFlight = false;
+    }
+  }
+  await loadData();
+}
+
 function scheduleAutoRefresh() {
-  if (autoRefreshTimer) { clearInterval(autoRefreshTimer); autoRefreshTimer = null; }
-  if (rangeIncludesToday(selectedRange)) {
-    autoRefreshTimer = setInterval(loadData, 30000);
+  if (!rawData) return;
+  const includesToday = rangeIncludesToday(selectedRange);
+  const refreshNote = includesToday ? '<br>Auto-refresh in 30s' : '';
+  document.getElementById('meta').innerHTML = 'Updated: ' + esc(rawData.generated_at) + refreshNote;
+
+  if (includesToday && autoRefreshTimer === null) {
+    autoRefreshTimer = setInterval(autoRefreshTick, 30000);
+  } else if (!includesToday && autoRefreshTimer !== null) {
+    clearInterval(autoRefreshTimer);
+    autoRefreshTimer = null;
   }
 }
 
+// ── Footer meta: version, extension promo, update check ──────────────────────
+// APP_CONFIG is injected server-side (see do_GET). { version, surface }.
+const APP_CONFIG = window.APP_CONFIG || { version: '', surface: 'web' };
+const REPO_URL = 'https://github.com/PhilippSolay/claude-usage';
+const MARKETPLACE_URL = 'https://marketplace.visualstudio.com/items?itemName=PawelHuryn.claude-usage-phuryn';
+const UPDATE_CACHE_KEY = 'cu_update_check';
+const UPDATE_CACHE_TTL = 24 * 60 * 60 * 1000;  // re-check GitHub at most once a day
+
+// Compare dotted numeric versions ("1.3.0"); leading "v" tolerated. Returns
+// true only when `latest` is strictly ahead of `current`.
+function isNewer(latest, current) {
+  const a = String(latest).replace(/^v/, '').split('.').map(n => parseInt(n, 10) || 0);
+  const b = String(current).replace(/^v/, '').split('.').map(n => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const x = a[i] || 0, y = b[i] || 0;
+    if (x > y) return true;
+    if (x < y) return false;
+  }
+  return false;
+}
+
+function appendUpdateLink(latest) {
+  const el = document.getElementById('footer-meta');
+  if (!el || !el.innerHTML) return;
+  const a = document.createElement('a');
+  a.className = 'update-link';
+  a.href = REPO_URL + '/releases/latest';
+  a.target = '_blank';
+  a.rel = 'noopener';
+  a.textContent = 'Update to v' + latest;
+  el.insertAdjacentHTML('beforeend', '&nbsp;&middot;&nbsp;');
+  el.appendChild(a);
+}
+
+// Web only. Asks GitHub's public releases API whether a newer release exists and,
+// if so, appends an "Update to vX.Y.Z" link. Cached in localStorage for 24h and
+// fully fail-silent (offline / rate-limited / blocked -> no link, no error). No
+// usage data is sent; this is a plain unauthenticated GET of release metadata.
+function checkForUpdate(current) {
+  let cached = null;
+  try { cached = JSON.parse(localStorage.getItem(UPDATE_CACHE_KEY) || 'null'); } catch (e) {}
+  if (cached && cached.latest && cached.ts && (Date.now() - cached.ts) < UPDATE_CACHE_TTL) {
+    if (isNewer(cached.latest, current)) appendUpdateLink(cached.latest);
+    return;
+  }
+  fetch('https://api.github.com/repos/PhilippSolay/claude-usage/releases/latest', {
+    headers: { 'Accept': 'application/vnd.github+json' }
+  })
+    .then(r => r.ok ? r.json() : null)
+    .then(data => {
+      if (!data || !data.tag_name) return;
+      const latest = String(data.tag_name).replace(/^v/, '');
+      try { localStorage.setItem(UPDATE_CACHE_KEY, JSON.stringify({ ts: Date.now(), latest: latest })); } catch (e) {}
+      if (isNewer(latest, current)) appendUpdateLink(latest);
+    })
+    .catch(() => {});  // fail-silent: never let a version check disrupt the dashboard
+}
+
+function initFooterMeta() {
+  const el = document.getElementById('footer-meta');
+  if (!el) return;
+  const v = APP_CONFIG.version || '';
+  const parts = [];
+  if (v) {
+    parts.push('Version <a href="' + REPO_URL + '/releases/tag/v' + esc(v) + '" target="_blank" rel="noopener">v' + esc(v) + '</a>');
+  }
+  // The web build promotes the extension; the embedded build is already in it.
+  if (APP_CONFIG.surface !== 'vscode') {
+    parts.push('<a href="' + MARKETPLACE_URL + '" target="_blank" rel="noopener">Get the VS Code extension</a>');
+  }
+  el.innerHTML = parts.join('&nbsp;&middot;&nbsp;');
+  // VS Code auto-updates the extension, so only the web build checks for updates.
+  if (v && APP_CONFIG.surface !== 'vscode') checkForUpdate(v);
+}
+
+// ── Section nav + collapsible cards ─────────────────────────────────────────
+// The dashboard is one long scroll. The sticky jump bar teleports between
+// sections; collapsible cards fold away the ones you don't use. Collapse state
+// persists per card in localStorage and is independent of in-table Show
+// more/less (which only pages rows within a single table).
+const COLLAPSE_KEY = 'cu_collapsed_cards';
+const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+function loadCollapsedSet() {
+  try { return new Set(JSON.parse(localStorage.getItem(COLLAPSE_KEY) || '[]')); }
+  catch (e) { return new Set(); }
+}
+function saveCollapsedSet(set) {
+  try { localStorage.setItem(COLLAPSE_KEY, JSON.stringify([...set])); } catch (e) {}
+}
+
+// Charts created while their card is collapsed (display:none) lay out at zero
+// size; resize them once the card is shown again so Chart.js repaints to fit.
+function resizeChartsIn(card) {
+  card.querySelectorAll('canvas').forEach(cv => {
+    const ch = Object.values(charts).find(c => c && c.canvas === cv);
+    if (ch) ch.resize();
+  });
+}
+
+function setCardCollapsed(card, collapsed) {
+  card.classList.toggle('collapsed', collapsed);
+  const title = card.querySelector('h2, .section-title');
+  if (title) title.setAttribute('aria-expanded', String(!collapsed));
+}
+
+function toggleCard(card) {
+  const collapsed = !card.classList.contains('collapsed');
+  setCardCollapsed(card, collapsed);
+  const set = loadCollapsedSet();
+  if (collapsed) set.add(card.dataset.card); else set.delete(card.dataset.card);
+  saveCollapsedSet(set);
+  if (!collapsed) requestAnimationFrame(() => resizeChartsIn(card));
+}
+
+function jumpToSection(id) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  if (el.dataset.card && el.classList.contains('collapsed')) toggleCard(el);  // expand before scrolling
+  el.scrollIntoView({ behavior: prefersReducedMotion ? 'auto' : 'smooth', block: 'start' });
+}
+
+function initSectionNav() {
+  const bar = document.getElementById('jump-bar');
+  const container = document.querySelector('.container');
+  if (!container) return;
+
+  // Keep --jump-h synced to the bar's real height so scroll-margin clears it
+  // even when the links wrap to a second row on a narrow panel.
+  const syncJumpHeight = () => {
+    if (bar) document.documentElement.style.setProperty('--jump-h', bar.offsetHeight + 'px');
+  };
+  syncJumpHeight();
+  window.addEventListener('resize', syncJumpHeight);
+
+  // Restore persisted collapse state + make each title an accessible toggle.
+  const collapsed = loadCollapsedSet();
+  document.querySelectorAll('[data-card]').forEach(card => {
+    const title = card.querySelector('h2, .section-title');
+    if (title) {
+      title.setAttribute('role', 'button');
+      title.setAttribute('tabindex', '0');
+      title.title = 'Collapse / expand section';
+    }
+    setCardCollapsed(card, collapsed.has(card.dataset.card));
+  });
+
+  // Toggle a card from its title (caret included). Inner controls (CSV, TZ, sort
+  // headers) sit outside the title selector, so they keep their own behaviour.
+  const TITLE_SEL = '.chart-card > h2, .chart-header > h2, .table-card > .section-title, .section-header > .section-title';
+  const onTitleActivate = (e) => {
+    if (e.target.closest('.info-icon')) return;  // info tooltip, not a collapse toggle
+    if (e.type === 'keydown') { if (e.key !== 'Enter' && e.key !== ' ') return; e.preventDefault(); }
+    const title = e.target.closest(TITLE_SEL);
+    const card = title && title.closest('[data-card]');
+    if (card) toggleCard(card);
+  };
+  container.addEventListener('click', onTitleActivate);
+  container.addEventListener('keydown', onTitleActivate);
+
+  // Jump links teleport to a section (expanding it first if collapsed). Blur the
+  // clicked item so the hover/focus dropdown it lives in closes after the jump.
+  if (bar) bar.addEventListener('click', (e) => {
+    const link = e.target.closest('.jump-link');
+    if (link) { jumpToSection(link.dataset.target); link.blur(); }
+  });
+
+  // Mirror open/closed state on the menu triggers for assistive tech, and let
+  // Escape close an open menu.
+  document.querySelectorAll('.jump-menu').forEach(menu => {
+    const trig = menu.querySelector('.jump-trigger');
+    const sync = (open) => { if (trig) trig.setAttribute('aria-expanded', String(open)); };
+    // A mouse click must not focus (and thus pin) the trigger — otherwise the
+    // panel stays open after the pointer leaves and fights the next hover. Tab
+    // focus still works (it doesn't go through mousedown), keeping it keyboard-open.
+    if (trig) trig.addEventListener('mousedown', (e) => e.preventDefault());
+    menu.addEventListener('mouseenter', () => sync(true));
+    menu.addEventListener('mouseleave', () => sync(false));
+    menu.addEventListener('focusin', () => sync(true));
+    menu.addEventListener('focusout', () => sync(false));
+    menu.addEventListener('keydown', (e) => { if (e.key === 'Escape' && document.activeElement) document.activeElement.blur(); });
+  });
+
+  // Scroll-spy: highlight the link for the topmost section under the bar, and
+  // mark the parent Graphs/Tables trigger so the closed menu shows where you are.
+  const links = [...document.querySelectorAll('.jump-link')];
+  const menus = [...document.querySelectorAll('.jump-menu')];
+  const targets = links.map(l => document.getElementById(l.dataset.target)).filter(Boolean)
+    .sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1);
+  let spyScheduled = false;
+  const updateActive = () => {
+    spyScheduled = false;
+    const line = (bar ? bar.offsetHeight : 45) + 16;
+    let activeId = targets.length ? targets[0].id : null;
+    for (const t of targets) {
+      if (t.getBoundingClientRect().top - line <= 1) activeId = t.id; else break;
+    }
+    // At the very bottom the last (often short) section may never reach the line.
+    if (targets.length && (window.innerHeight + window.scrollY) >= document.body.scrollHeight - 4)
+      activeId = targets[targets.length - 1].id;
+    links.forEach(l => l.classList.toggle('active', l.dataset.target === activeId));
+    menus.forEach(menu => {
+      const trig = menu.querySelector('.jump-trigger');
+      if (trig) trig.classList.toggle('active', !!menu.querySelector('.jump-link.active'));
+    });
+  };
+  window.addEventListener('scroll', () => {
+    if (!spyScheduled) { spyScheduled = true; requestAnimationFrame(updateActive); }
+  }, { passive: true });
+  updateActive();
+}
+
+initFooterMeta();
+initSectionNav();
+selectedRange = readURLRange();
+document.getElementById('range-select').value = selectedRange;
 loadData();
-scheduleAutoRefresh();
 </script>
 </body>
 </html>
@@ -2445,26 +3509,77 @@ def find_icon_file():
     return None
 
 
+def browser_url(host, port):
+    if host in ("localhost", "", "0.0.0.0"):
+        host = "127.0.0.1"
+    return f"http://{host}:{port}"
+
+
+def is_loopback(host):
+    if host.lower() in ("localhost", "localhost."):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 class DashboardHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
+    def allow_request(self, check_origin=False):
+        if not is_loopback(self.server.server_address[0]) and os.environ.get("CLAUDE_USAGE_DOCKER") != "1":
+            return True
+
+        hosts = self.headers.get_all("Host", [])
+        authority = re.fullmatch(r"(\[[0-9a-f:.]+\]|[a-z0-9.]+)(?::([0-9]{1,5}))?",
+                                 hosts[0].lower()) if len(hosts) == 1 else None
+        if not authority or not is_loopback(authority[1].strip("[]")):
+            self.send_error(403, "Loopback Host required")
+            return False
+
+        if check_origin:
+            origins = self.headers.get_all("Origin", [])
+            port = int(authority[2]) if authority[2] else 80
+            same_origin = "http://" + authority[1] + (f":{port}" if port != 80 else "")
+            cross_site = self.headers.get("Sec-Fetch-Site") in ("cross-site", "same-site")
+            if (origins and origins != [same_origin]) or (not origins and cross_site):
+                self.send_error(403, "Same-origin rescan required")
+                return False
+        return True
+
     def do_GET(self):
+        if not self.allow_request():
+            return
         # self.path includes the query string, but every URL the UI emits has
         # one (e.g. "/?range=all"); compare the bare path so bookmarkable
         # URLs don't fall through to 404.
         path = urlparse(self.path).path
         if path in ("/", "/index.html"):
+            # Inject runtime config (version + surface) the page can't know at
+            # author time. json.dumps produces a valid JS object literal for the
+            # `window.APP_CONFIG = __APP_CONFIG_JSON__;` placeholder in the head.
+            config = json.dumps({"version": VERSION, "surface": SURFACE})
+            html = HTML_TEMPLATE.replace("__APP_CONFIG_JSON__", config)
+            body = html.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(HTML_TEMPLATE.encode("utf-8"))
+            self.wfile.write(body)
 
         elif path == "/api/data":
-            data = get_dashboard_data()
+            # Pass DB_PATH explicitly: get_dashboard_data's default arg is frozen
+            # to the original module global at def time, so a bare call would ignore
+            # a monkey-patched dashboard.DB_PATH (same contract as /api/rescan). This
+            # also keeps the dashboard reading the configured DB rather than a stale
+            # path captured at import.
+            data = get_dashboard_data(DB_PATH)
             body = json.dumps(data).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -2495,37 +3610,56 @@ class DashboardHandler(BaseHTTPRequestHandler):
         body = json.dumps(payload).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
     def do_POST(self):
         path = urlparse(self.path).path
-        # /api/rescan is incremental and preserves history; /api/rebuild is the
-        # destructive from-scratch path and takes a backup first.
+        # /api/rescan is incremental and keeps history; /api/rebuild is the
+        # destructive from-scratch path and backs the DB up first. Both mutate
+        # the DB, so both require a same-origin request.
+        if not self.allow_request(check_origin=path in ("/api/rescan", "/api/rebuild")):
+            return
         if path not in ("/api/rescan", "/api/rebuild"):
             self.send_response(404)
             self.end_headers()
             return
-
+        if not RESCAN_LOCK.acquire(blocking=False):
+            self._send_json({"busy": True})
+            return
         try:
-            result = run_scan(db_path=DB_PATH, rebuild=(path == "/api/rebuild"))
+            result = run_scan(
+                db_path=DB_PATH,
+                rebuild=(path == "/api/rebuild"),
+                projects_dirs=getattr(self.server, "projects_dirs", None),
+            )
         except Exception as e:
             self._send_json({"error": "Scan failed: %s" % e}, status=500)
             return
+        finally:
+            RESCAN_LOCK.release()
         self._send_json(result)
 
 
-def serve(host=None, port=None):
+def serve(host=None, port=None, surface=None, projects_dirs=None, on_ready=None):
+    global SURFACE
+    if surface:
+        SURFACE = surface
     host = host or os.environ.get("HOST", "localhost")
     port = port or int(os.environ.get("PORT", "8080"))
-    server = ThreadingHTTPServer((host, port), DashboardHandler)
-    print(f"Dashboard running at http://{host}:{port}")
-    print("Press Ctrl+C to stop.")
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\nStopped.")
+    with ThreadingHTTPServer((host, port), DashboardHandler) as server:
+        server.projects_dirs = projects_dirs
+        url = browser_url(*server.server_address)
+        print(f"Dashboard running at {url}")
+        print("Press Ctrl+C to stop.")
+        if on_ready:
+            on_ready(url)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            print("\nStopped.")
 
 
 if __name__ == "__main__":

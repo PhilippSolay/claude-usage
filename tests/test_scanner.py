@@ -6,12 +6,16 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from scanner import (
     get_db, init_db, project_name_from_cwd, parse_jsonl_file,
     aggregate_sessions, upsert_sessions, insert_turns, scan,
+    _backfill_topics, _backfill_cache_1h, _ensure_column, _meta_get, _meta_set,
     backfill_accounts,
 )
+import accounts as accounts_mod
+
 
 
 class TestProjectNameFromCwd(unittest.TestCase):
@@ -74,6 +78,34 @@ def _make_user_record(session_id="sess-1", timestamp="2026-04-08T09:59:00Z",
     })
 
 
+def _make_user_record_with_text(session_id="sess-1", text="Please fix the bug",
+                                timestamp="2026-04-08T09:59:00Z",
+                                cwd="/home/user/project"):
+    return json.dumps({
+        "type": "user",
+        "sessionId": session_id,
+        "timestamp": timestamp,
+        "cwd": cwd,
+        "message": {"content": [{"type": "text", "text": text}]},
+    })
+
+
+def _make_custom_title_record(session_id="sess-1", title="Custom Topic"):
+    return json.dumps({
+        "type": "custom-title",
+        "sessionId": session_id,
+        "customTitle": title,
+    })
+
+
+def _make_ai_title_record(session_id="sess-1", title="AI Topic"):
+    return json.dumps({
+        "type": "ai-title",
+        "sessionId": session_id,
+        "aiTitle": title,
+    })
+
+
 class TestParseJsonlFile(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp()
@@ -90,7 +122,7 @@ class TestParseJsonlFile(unittest.TestCase):
             _make_user_record(),
             _make_assistant_record(),
         ])
-        metas, turns, line_count = parse_jsonl_file(path)
+        metas, turns, _, line_count = parse_jsonl_file(path)
         self.assertEqual(len(metas), 1)
         self.assertEqual(len(turns), 1)
         self.assertEqual(metas[0]["session_id"], "sess-1")
@@ -103,7 +135,7 @@ class TestParseJsonlFile(unittest.TestCase):
             _make_assistant_record(input_tokens=0, output_tokens=0,
                                    cache_read=0, cache_creation=0),
         ])
-        _, turns, _ = parse_jsonl_file(path)
+        _, turns, _, _ = parse_jsonl_file(path)
         self.assertEqual(len(turns), 0)
 
     def test_skips_non_assistant_user_types(self):
@@ -111,7 +143,7 @@ class TestParseJsonlFile(unittest.TestCase):
             json.dumps({"type": "system", "sessionId": "s1"}),
             _make_assistant_record(session_id="s1"),
         ])
-        metas, turns, _ = parse_jsonl_file(path)
+        metas, turns, _, _ = parse_jsonl_file(path)
         self.assertEqual(len(turns), 1)
 
     def test_handles_malformed_json(self):
@@ -119,12 +151,12 @@ class TestParseJsonlFile(unittest.TestCase):
             "not valid json",
             _make_assistant_record(),
         ])
-        _, turns, _ = parse_jsonl_file(path)
+        _, turns, _, _ = parse_jsonl_file(path)
         self.assertEqual(len(turns), 1)
 
     def test_handles_empty_file(self):
         path = self._write_jsonl("test.jsonl", [])
-        metas, turns, _ = parse_jsonl_file(path)
+        metas, turns, _, _ = parse_jsonl_file(path)
         self.assertEqual(len(metas), 0)
         self.assertEqual(len(turns), 0)
 
@@ -133,7 +165,7 @@ class TestParseJsonlFile(unittest.TestCase):
             _make_assistant_record(session_id="s1"),
             _make_assistant_record(session_id="s2"),
         ])
-        metas, turns, _ = parse_jsonl_file(path)
+        metas, turns, _, _ = parse_jsonl_file(path)
         self.assertEqual(len(metas), 2)
         self.assertEqual(len(turns), 2)
 
@@ -143,7 +175,7 @@ class TestParseJsonlFile(unittest.TestCase):
             _make_assistant_record(timestamp="2026-04-08T09:05:00Z"),
             _make_assistant_record(timestamp="2026-04-08T09:10:00Z"),
         ])
-        metas, _, _ = parse_jsonl_file(path)
+        metas, _, _, _ = parse_jsonl_file(path)
         self.assertEqual(metas[0]["first_timestamp"], "2026-04-08T09:00:00Z")
         self.assertEqual(metas[0]["last_timestamp"], "2026-04-08T09:10:00Z")
 
@@ -162,7 +194,7 @@ class TestParseJsonlFile(unittest.TestCase):
             },
         })
         path = self._write_jsonl("test.jsonl", [record])
-        _, turns, _ = parse_jsonl_file(path)
+        _, turns, _, _ = parse_jsonl_file(path)
         self.assertEqual(turns[0]["tool_name"], "Read")
 
 
@@ -189,7 +221,7 @@ class TestMessageIdDedup(unittest.TestCase):
             # Streaming event 3: final usage (same message)
             _make_assistant_record(message_id="msg-abc", input_tokens=150, output_tokens=80),
         ])
-        _, turns, _ = parse_jsonl_file(path)
+        _, turns, _, _ = parse_jsonl_file(path)
         self.assertEqual(len(turns), 1)
         # Last record wins (has final tallies)
         self.assertEqual(turns[0]["input_tokens"], 150)
@@ -202,7 +234,7 @@ class TestMessageIdDedup(unittest.TestCase):
             _make_assistant_record(message_id="msg-1", input_tokens=100),
             _make_assistant_record(message_id="msg-2", input_tokens=200),
         ])
-        _, turns, _ = parse_jsonl_file(path)
+        _, turns, _, _ = parse_jsonl_file(path)
         self.assertEqual(len(turns), 2)
 
     def test_records_without_message_id_kept(self):
@@ -211,7 +243,7 @@ class TestMessageIdDedup(unittest.TestCase):
             _make_assistant_record(input_tokens=100),
             _make_assistant_record(input_tokens=200),
         ])
-        _, turns, _ = parse_jsonl_file(path)
+        _, turns, _, _ = parse_jsonl_file(path)
         self.assertEqual(len(turns), 2)
 
     def test_mixed_with_and_without_ids(self):
@@ -221,7 +253,7 @@ class TestMessageIdDedup(unittest.TestCase):
             _make_assistant_record(message_id="msg-1", input_tokens=100),  # deduped
             _make_assistant_record(input_tokens=200),  # no id, kept
         ])
-        _, turns, _ = parse_jsonl_file(path)
+        _, turns, _, _ = parse_jsonl_file(path)
         self.assertEqual(len(turns), 2)  # 1 deduped + 1 without id
         token_sums = sorted([t["input_tokens"] for t in turns])
         self.assertEqual(token_sums, [100, 200])
@@ -295,6 +327,46 @@ class TestMessageIdDedupIntegration(unittest.TestCase):
         conn.close()
         # Should still be 1 turn (UNIQUE index prevents duplicate)
         self.assertEqual(count2, 1)
+
+    def test_scan_landing_mid_stream_is_corrected_by_the_next_scan(self):
+        """A turn stored from partial snapshots must not stay frozen.
+
+        Claude Code writes several records per response while it streams, and
+        only the last carries the final tallies. A scan that runs before the
+        response finishes stores the partial ones; the next scan reads the final
+        record and has to correct the turn rather than drop it on the unique
+        message_id index.
+        """
+        with open(self.filepath, "w") as f:
+            f.write(_make_user_record(session_id="sess-1") + "\n")
+            f.write(_make_assistant_record(session_id="sess-1", message_id="msg-1",
+                                           input_tokens=1200, output_tokens=10) + "\n")
+            f.write(_make_assistant_record(session_id="sess-1", message_id="msg-1",
+                                           input_tokens=1200, output_tokens=40) + "\n")
+        # Pin mtime so the second scan sees a changed file regardless of clock
+        # resolution on the runner.
+        os.utime(self.filepath, (1_000_000, 1_000_000))
+
+        scan(projects_dir=self.projects_dir.parent.parent,
+             db_path=self.db_path, verbose=False)
+
+        # The response finishes and its final record lands in the transcript.
+        with open(self.filepath, "a") as f:
+            f.write(_make_assistant_record(session_id="sess-1", message_id="msg-1",
+                                           input_tokens=1200, output_tokens=900) + "\n")
+        os.utime(self.filepath, (1_000_100, 1_000_100))
+
+        scan(projects_dir=self.projects_dir.parent.parent,
+             db_path=self.db_path, verbose=False)
+
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        turns = conn.execute("SELECT * FROM turns").fetchall()
+        self.assertEqual(len(turns), 1, "the streaming records must stay one turn")
+        self.assertEqual(turns[0]["output_tokens"], 900)
+        session = conn.execute("SELECT * FROM sessions").fetchone()
+        self.assertEqual(session["total_output_tokens"], 900)
+        conn.close()
 
     def test_schema_migration_adds_message_id(self):
         """Existing DBs without message_id column should be upgraded."""
@@ -665,15 +737,738 @@ class TestParseJsonlFileLineCount(unittest.TestCase):
             f.write(_make_user_record() + "\n")
             f.write(_make_assistant_record() + "\n")
             f.write(_make_assistant_record(timestamp="2026-04-08T10:01:00Z") + "\n")
-        _, _, line_count = parse_jsonl_file(path)
+        _, _, _, line_count = parse_jsonl_file(path)
         self.assertEqual(line_count, 3)
 
     def test_empty_file_returns_zero(self):
         path = os.path.join(self.tmpdir, "empty.jsonl")
         with open(path, "w") as f:
             pass
-        _, _, line_count = parse_jsonl_file(path)
+        _, _, _, line_count = parse_jsonl_file(path)
         self.assertEqual(line_count, 0)
+
+
+class TestSessionTopic(unittest.TestCase):
+    """Topic extraction from custom-title / ai-title records (#147)."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+
+    def _write_jsonl(self, lines):
+        path = os.path.join(self.tmpdir, "t.jsonl")
+        with open(path, "w") as f:
+            for line in lines:
+                f.write(line + "\n")
+        return path
+
+    def test_custom_title_sets_topic(self):
+        path = self._write_jsonl([
+            _make_user_record(),
+            _make_assistant_record(),
+            _make_custom_title_record(title="Ship the release"),
+        ])
+        metas, _, _, _ = parse_jsonl_file(path)
+        self.assertEqual(metas[0]["topic"], "Ship the release")
+
+    def test_ai_title_used_when_no_custom(self):
+        path = self._write_jsonl([
+            _make_assistant_record(),
+            _make_ai_title_record(title="Debug the crash"),
+        ])
+        metas, _, _, _ = parse_jsonl_file(path)
+        self.assertEqual(metas[0]["topic"], "Debug the crash")
+
+    def test_custom_title_wins_when_it_comes_after_ai_title(self):
+        path = self._write_jsonl([
+            _make_assistant_record(),
+            _make_ai_title_record(title="AI guess"),
+            _make_custom_title_record(title="User label"),
+        ])
+        metas, _, _, _ = parse_jsonl_file(path)
+        self.assertEqual(metas[0]["topic"], "User label")
+
+    def test_custom_title_not_overridden_by_later_ai_title(self):
+        path = self._write_jsonl([
+            _make_assistant_record(),
+            _make_custom_title_record(title="User label"),
+            _make_ai_title_record(title="AI guess"),
+        ])
+        metas, _, _, _ = parse_jsonl_file(path)
+        self.assertEqual(metas[0]["topic"], "User label")
+
+    def test_no_title_record_leaves_topic_empty(self):
+        # No fallback to the first user message, even when its text is present
+        # (#147) — an untitled session gets an empty Topic column, not the prompt.
+        path = self._write_jsonl([
+            _make_user_record_with_text(text="Please fix the login bug"),
+            _make_assistant_record(),
+        ])
+        metas, _, _, _ = parse_jsonl_file(path)
+        self.assertIsNone(metas[0]["topic"])
+
+
+class TestProjectNameFromTitleFirstSession(unittest.TestCase):
+    """A session renamed with /rename starts its JSONL with a custom-title
+    record that carries no cwd. The project must still come from the first
+    record that has one, not stay "unknown" forever."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+
+    def _write_jsonl(self, lines):
+        path = os.path.join(self.tmpdir, "t.jsonl")
+        with open(path, "w") as f:
+            for line in lines:
+                f.write(line + "\n")
+        return path
+
+    def test_title_record_first_then_cwd_from_user_record(self):
+        path = self._write_jsonl([
+            _make_custom_title_record(title="Netomat-internal-net"),
+            _make_user_record(cwd="/home/user/netomat/homenet"),
+            _make_assistant_record(cwd="/home/user/netomat/homenet"),
+        ])
+        metas, _, _, _ = parse_jsonl_file(path)
+        self.assertEqual(metas[0]["project_name"], "netomat/homenet")
+        self.assertEqual(metas[0]["topic"], "Netomat-internal-net")
+
+    def test_ai_title_first_then_cwd_from_assistant_record(self):
+        path = self._write_jsonl([
+            _make_ai_title_record(title="guess"),
+            _make_assistant_record(cwd="/home/user/clients/bbip"),
+        ])
+        metas, _, _, _ = parse_jsonl_file(path)
+        self.assertEqual(metas[0]["project_name"], "clients/bbip")
+
+    def test_first_cwd_wins_over_later_different_cwd(self):
+        path = self._write_jsonl([
+            _make_custom_title_record(title="t"),
+            _make_user_record(cwd="/home/user/first/proj"),
+            _make_assistant_record(cwd="/home/user/other/dir"),
+        ])
+        metas, _, _, _ = parse_jsonl_file(path)
+        self.assertEqual(metas[0]["project_name"], "first/proj")
+
+    def test_scan_backfills_unknown_row_on_incremental_rescan(self):
+        # First scan sees only the title record + a cwd-less user record, so the
+        # row is stored as "unknown". The next chunk carries a cwd; the UPDATE
+        # path must fill the project in instead of keeping "unknown".
+        import time
+        projects_dir = Path(self.tmpdir) / "projects" / "user" / "proj"
+        projects_dir.mkdir(parents=True)
+        db_path = Path(self.tmpdir) / "usage.db"
+        filepath = projects_dir / "sess-1.jsonl"
+        with open(filepath, "w") as f:
+            f.write(_make_custom_title_record(title="t") + "\n")
+            f.write(_make_assistant_record(cwd="", timestamp="2026-04-08T09:00:00Z") + "\n")
+        scan(projects_dir=projects_dir.parent.parent, db_path=db_path, verbose=False)
+        conn = sqlite3.connect(db_path)
+        self.assertEqual(conn.execute("SELECT project_name FROM sessions").fetchone()[0], "unknown")
+        conn.close()
+
+        time.sleep(0.05)
+        with open(filepath, "a") as f:
+            f.write(_make_assistant_record(cwd="/home/user/real/proj",
+                                           timestamp="2026-04-08T09:01:00Z",
+                                           message_id="msg-2") + "\n")
+        scan(projects_dir=projects_dir.parent.parent, db_path=db_path, verbose=False)
+        conn = sqlite3.connect(db_path)
+        self.assertEqual(conn.execute("SELECT project_name FROM sessions").fetchone()[0], "real/proj")
+        conn.close()
+
+
+class TestSessionTopicScan(unittest.TestCase):
+    """Topic persistence through scan(): DB write, incremental capture, and the
+    no-phantom-row guard (#147)."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        self.projects_dir = Path(self.tmpdir) / "projects" / "user" / "proj"
+        self.projects_dir.mkdir(parents=True)
+        self.db_path = Path(self.tmpdir) / "usage.db"
+        self.filepath = self.projects_dir / "sess-1.jsonl"
+
+    def _scan(self):
+        return scan(projects_dir=self.projects_dir.parent.parent,
+                    db_path=self.db_path, verbose=False)
+
+    def _topic(self, session_id="sess-1"):
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT topic FROM sessions WHERE session_id = ?",
+                           (session_id,)).fetchone()
+        conn.close()
+        return row["topic"] if row else "<<no row>>"
+
+    def test_topic_persisted_to_db(self):
+        with open(self.filepath, "w") as f:
+            f.write(_make_user_record(session_id="sess-1",
+                                      timestamp="2026-04-08T09:00:00Z") + "\n")
+            f.write(_make_assistant_record(session_id="sess-1",
+                                           timestamp="2026-04-08T09:01:00Z") + "\n")
+            f.write(_make_custom_title_record(session_id="sess-1",
+                                              title="Release day") + "\n")
+        self._scan()
+        self.assertEqual(self._topic(), "Release day")
+
+    def test_topic_captured_when_title_arrives_in_later_scan(self):
+        # First scan: turns only, no title -> empty. Claude Code appends the
+        # ai-title later; the incremental rescan must pick it up via the UPDATE
+        # path. Regression guard for the phantom-INSERT change.
+        import time
+        with open(self.filepath, "w") as f:
+            f.write(_make_user_record(session_id="sess-1",
+                                      timestamp="2026-04-08T09:00:00Z") + "\n")
+            f.write(_make_assistant_record(session_id="sess-1",
+                                           timestamp="2026-04-08T09:01:00Z") + "\n")
+        self._scan()
+        self.assertIsNone(self._topic())
+
+        time.sleep(0.05)
+        with open(self.filepath, "a") as f:
+            f.write(_make_ai_title_record(session_id="sess-1",
+                                          title="Generated title") + "\n")
+        self._scan()
+        self.assertEqual(self._topic(), "Generated title")
+
+    def test_topic_preserved_when_later_scan_has_no_title(self):
+        import time
+        with open(self.filepath, "w") as f:
+            f.write(_make_user_record(session_id="sess-1",
+                                      timestamp="2026-04-08T09:00:00Z") + "\n")
+            f.write(_make_assistant_record(session_id="sess-1",
+                                           timestamp="2026-04-08T09:01:00Z") + "\n")
+            f.write(_make_custom_title_record(session_id="sess-1",
+                                              title="Keep me") + "\n")
+        self._scan()
+        self.assertEqual(self._topic(), "Keep me")
+
+        time.sleep(0.05)
+        with open(self.filepath, "a") as f:
+            f.write(_make_assistant_record(session_id="sess-1",
+                                           timestamp="2026-04-08T09:05:00Z",
+                                           input_tokens=200, output_tokens=100) + "\n")
+        self._scan()
+        # A later, title-less rescan must not wipe the stored topic.
+        self.assertEqual(self._topic(), "Keep me")
+
+    def test_title_only_session_creates_no_phantom_row(self):
+        # A record stream with a title but no turns for that session must not
+        # INSERT a token-less phantom row.
+        with open(self.filepath, "w") as f:
+            f.write(_make_user_record(session_id="sess-1",
+                                      timestamp="2026-04-08T09:00:00Z") + "\n")
+            f.write(_make_assistant_record(session_id="sess-1",
+                                           timestamp="2026-04-08T09:01:00Z") + "\n")
+            f.write(_make_custom_title_record(session_id="ghost",
+                                              title="Orphan") + "\n")
+        self._scan()
+        self.assertEqual(self._topic("ghost"), "<<no row>>")  # no phantom row
+        self.assertIsNone(self._topic("sess-1"))  # real session, just no title
+
+
+class TestTopicBackfill(unittest.TestCase):
+    """One-time backfill of topics for DBs that predate topic support (#147)."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        self.projects_dir = Path(self.tmpdir) / "projects" / "user" / "proj"
+        self.projects_dir.mkdir(parents=True)
+        self.db_path = Path(self.tmpdir) / "usage.db"
+        self.filepath = self.projects_dir / "sess-1.jsonl"
+
+    def _scan(self):
+        return scan(projects_dir=self.projects_dir.parent.parent,
+                    db_path=self.db_path, verbose=False)
+
+    def _row(self, session_id="sess-1"):
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM sessions WHERE session_id = ?",
+                           (session_id,)).fetchone()
+        conn.close()
+        return row
+
+    def _reset_for_backfill(self):
+        """Simulate a not-yet-backfilled DB: clear the captured topic and the
+        one-time 'done' marker so the next scan re-runs the backfill."""
+        conn = get_db(self.db_path)
+        conn.execute("UPDATE sessions SET topic = NULL WHERE session_id = 'sess-1'")
+        conn.execute("DELETE FROM schema_meta WHERE key = 'topic_backfill_done'")
+        conn.commit()
+        conn.close()
+
+    def test_backfill_fills_topic_from_already_processed_file(self):
+        # A file with a title record is fully scanned, then we simulate the
+        # pre-topic state (topic NULL, flag armed). The file is unchanged, so the
+        # incremental scan skips it — only the backfill can refill the topic.
+        with open(self.filepath, "w") as f:
+            f.write(_make_user_record(session_id="sess-1",
+                                      timestamp="2026-04-08T09:00:00Z") + "\n")
+            f.write(_make_assistant_record(session_id="sess-1",
+                                           timestamp="2026-04-08T09:01:00Z") + "\n")
+            f.write(_make_custom_title_record(session_id="sess-1",
+                                              title="Backfilled topic") + "\n")
+        self._scan()
+        self._reset_for_backfill()
+
+        result = self._scan()  # file unchanged -> skipped, but backfill runs
+        self.assertEqual(result["skipped"], 1)
+        self.assertEqual(self._row()["topic"], "Backfilled topic")
+
+    def test_backfill_runs_only_once(self):
+        with open(self.filepath, "w") as f:
+            f.write(_make_user_record(session_id="sess-1",
+                                      timestamp="2026-04-08T09:00:00Z") + "\n")
+            f.write(_make_assistant_record(session_id="sess-1",
+                                           timestamp="2026-04-08T09:01:00Z") + "\n")
+            f.write(_make_ai_title_record(session_id="sess-1",
+                                          title="Only once") + "\n")
+        self._scan()
+        self._reset_for_backfill()
+        self._scan()  # backfill fires, records 'done'
+        self.assertEqual(self._row()["topic"], "Only once")
+
+        # The one-time backfill is now recorded as done.
+        conn = get_db(self.db_path)
+        self.assertEqual(_meta_get(conn, "topic_backfill_done"), "1")
+        # Null the topic WITHOUT clearing the marker: a later scan must not
+        # refill it (the one-time backfill already ran).
+        conn.execute("UPDATE sessions SET topic = NULL WHERE session_id = 'sess-1'")
+        conn.commit()
+        conn.close()
+        self._scan()
+        self.assertIsNone(self._row()["topic"])
+
+    def test_backfill_does_not_touch_token_totals(self):
+        with open(self.filepath, "w") as f:
+            f.write(_make_user_record(session_id="sess-1",
+                                      timestamp="2026-04-08T09:00:00Z") + "\n")
+            f.write(_make_assistant_record(session_id="sess-1",
+                                           timestamp="2026-04-08T09:01:00Z",
+                                           input_tokens=100, output_tokens=50) + "\n")
+            f.write(_make_custom_title_record(session_id="sess-1",
+                                              title="No drift") + "\n")
+        self._scan()
+        before = self._row()
+        self._reset_for_backfill()
+        self._scan()
+        after = self._row()
+        self.assertEqual(after["topic"], "No drift")
+        # Tokens / turn count unchanged: backfill only reads title records.
+        self.assertEqual(after["total_input_tokens"], before["total_input_tokens"])
+        self.assertEqual(after["total_output_tokens"], before["total_output_tokens"])
+        self.assertEqual(after["turn_count"], before["turn_count"])
+
+    def test_backfill_unit_updates_only_sessions_missing_a_topic(self):
+        # Direct unit test: a session that already has a topic is not clobbered.
+        conn = get_db(self.db_path)
+        init_db(conn)
+        conn.execute("INSERT INTO sessions (session_id, topic) VALUES ('keep', 'existing')")
+        conn.execute("INSERT INTO sessions (session_id, topic) VALUES ('fill', NULL)")
+        conn.commit()
+        path = str(self.filepath)
+        with open(path, "w") as f:
+            f.write(_make_custom_title_record(session_id="keep", title="SHOULD NOT WIN") + "\n")
+            f.write(_make_ai_title_record(session_id="fill", title="filled") + "\n")
+        filled = _backfill_topics(conn, [path])
+        self.assertEqual(filled, 1)  # only 'fill' needed a topic
+        self.assertEqual(conn.execute("SELECT topic FROM sessions WHERE session_id='keep'").fetchone()[0], "existing")
+        self.assertEqual(conn.execute("SELECT topic FROM sessions WHERE session_id='fill'").fetchone()[0], "filled")
+        conn.close()
+
+
+def _make_split_record(message_id, cache_5m, cache_1h, output_tokens=50,
+                       session_id="sess-1", timestamp="2026-11-20T10:00:00Z",
+                       model="claude-opus-5-5"):
+    """An assistant record whose usage splits cache writes by TTL, as Claude
+    Code logs them (usage.cache_creation.ephemeral_5m/1h_input_tokens)."""
+    return json.dumps({
+        "type": "assistant",
+        "sessionId": session_id,
+        "timestamp": timestamp,
+        "cwd": "/home/user/project",
+        "message": {
+            "id": message_id,
+            "model": model,
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": output_tokens,
+                "cache_read_input_tokens": 1000,
+                "cache_creation_input_tokens": cache_5m + cache_1h,
+                "cache_creation": {
+                    "ephemeral_5m_input_tokens": cache_5m,
+                    "ephemeral_1h_input_tokens": cache_1h,
+                },
+            },
+            "content": [],
+        },
+    })
+
+
+class TestCache1hSplit(unittest.TestCase):
+    """#162: the 1-hour share of cache writes is stored per turn and per
+    session, kept current when a streamed message is re-read (#169), and
+    backfilled once for turns stored before the column existed."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        self.projects_dir = Path(self.tmpdir) / "projects" / "user" / "proj"
+        self.projects_dir.mkdir(parents=True)
+        self.db_path = Path(self.tmpdir) / "usage.db"
+        self.filepath = self.projects_dir / "sess-1.jsonl"
+
+    def _write(self, lines, mode="w"):
+        with open(self.filepath, mode) as f:
+            for line in lines:
+                f.write(line + "\n")
+        # Make sure an append is seen as a change even on coarse mtime clocks.
+        st = os.stat(self.filepath)
+        os.utime(self.filepath, (st.st_atime, st.st_mtime + 5))
+
+    def _scan(self):
+        return scan(projects_dir=self.projects_dir.parent.parent,
+                    db_path=self.db_path, verbose=False)
+
+    def _query(self, sql, *args):
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(sql, args).fetchall()
+        conn.close()
+        return rows
+
+    def _session(self):
+        return self._query("SELECT * FROM sessions WHERE session_id = 'sess-1'")[0]
+
+    def test_scan_stores_split_on_turn_and_session(self):
+        self._write([_make_split_record("msg-1", cache_5m=200, cache_1h=800)])
+        self._scan()
+        turn = self._query("SELECT * FROM turns WHERE message_id = 'msg-1'")[0]
+        self.assertEqual(turn["cache_creation_tokens"], 1000)
+        self.assertEqual(turn["cache_creation_1h_tokens"], 800)
+        self.assertEqual(self._session()["total_cache_creation_1h"], 800)
+
+    def test_incremental_append_adds_to_session_split(self):
+        self._write([_make_split_record("msg-1", cache_5m=200, cache_1h=800)])
+        self._scan()
+        self._write([_make_split_record("msg-2", cache_5m=0, cache_1h=300,
+                                        timestamp="2026-11-20T10:05:00Z")], mode="a")
+        result = self._scan()
+        self.assertEqual(result["updated"], 1)
+        self.assertEqual(self._session()["total_cache_creation_1h"], 1100)
+
+    def test_reread_of_streamed_message_updates_split(self):
+        # The first scan sees only a partial streaming record; the final record
+        # for the same message arrives later with more output and the split.
+        self._write([_make_split_record("msg-1", cache_5m=1000, cache_1h=0, output_tokens=1)])
+        self._scan()
+        self._write([_make_split_record("msg-1", cache_5m=200, cache_1h=800, output_tokens=50)],
+                    mode="a")
+        self._scan()
+        turns = self._query("SELECT * FROM turns")
+        self.assertEqual(len(turns), 1)
+        self.assertEqual(turns[0]["output_tokens"], 50)
+        self.assertEqual(turns[0]["cache_creation_1h_tokens"], 800)
+        session = self._session()
+        self.assertEqual(session["total_output_tokens"], 50)
+        self.assertEqual(session["total_cache_creation_1h"], 800)
+
+    def _reset_for_backfill(self):
+        """Simulate a DB scanned before the split existed: the column reads 0
+        and the one-time marker is armed again."""
+        conn = get_db(self.db_path)
+        conn.execute("UPDATE turns SET cache_creation_1h_tokens = 0")
+        conn.execute("UPDATE sessions SET total_cache_creation_1h = 0")
+        conn.execute("DELETE FROM schema_meta WHERE key = 'cache_1h_backfill_done'")
+        conn.commit()
+        conn.close()
+
+    def test_backfill_fills_split_from_already_processed_file(self):
+        self._write([
+            _make_split_record("msg-1", cache_5m=1000, cache_1h=0, output_tokens=1),
+            _make_split_record("msg-1", cache_5m=200, cache_1h=800, output_tokens=50),
+            _make_split_record("msg-2", cache_5m=100, cache_1h=0,
+                               timestamp="2026-11-20T10:05:00Z"),
+        ])
+        self._scan()
+        before = self._session()
+        self._reset_for_backfill()
+
+        result = self._scan()  # file unchanged -> skipped, but the backfill runs
+        self.assertEqual(result["skipped"], 1)
+        # The last record of msg-1 wins, as in the main parse.
+        turn = self._query("SELECT * FROM turns WHERE message_id = 'msg-1'")[0]
+        self.assertEqual(turn["cache_creation_1h_tokens"], 800)
+        after = self._session()
+        self.assertEqual(after["total_cache_creation_1h"], 800)
+        # Nothing else moved.
+        for col in ("total_input_tokens", "total_output_tokens", "total_cache_read",
+                    "total_cache_creation", "turn_count"):
+            self.assertEqual(after[col], before[col], col)
+
+        conn = get_db(self.db_path)
+        self.assertEqual(_meta_get(conn, "cache_1h_backfill_done"), "1")
+        conn.close()
+
+    def test_backfill_runs_only_once(self):
+        self._write([_make_split_record("msg-1", cache_5m=200, cache_1h=800)])
+        self._scan()
+        self._reset_for_backfill()
+        self._scan()
+        conn = get_db(self.db_path)
+        conn.execute("UPDATE turns SET cache_creation_1h_tokens = 0")
+        conn.commit()
+        conn.close()
+        self._scan()  # marker set: no second backfill
+        turn = self._query("SELECT * FROM turns WHERE message_id = 'msg-1'")[0]
+        self.assertEqual(turn["cache_creation_1h_tokens"], 0)
+
+    def test_backfill_clamps_to_cache_writes_and_skips_fresh_db(self):
+        conn = get_db(self.db_path)
+        init_db(conn)
+        # Fresh DB: nothing to backfill, and the files aren't even read.
+        self.assertEqual(_backfill_cache_1h(conn, [str(self.filepath)]), 0)
+        insert_turns(conn, [{
+            "session_id": "sess-1", "timestamp": "2026-11-20T10:00:00Z",
+            "model": "claude-opus-5-5", "input_tokens": 10, "output_tokens": 50,
+            "cache_read_tokens": 0, "cache_creation_tokens": 500,
+            "tool_name": None, "cwd": "/tmp", "message_id": "msg-1",
+        }])
+        conn.commit()
+        # A record claiming more 1-hour tokens than the stored turn's writes.
+        self._write([_make_split_record("msg-1", cache_5m=0, cache_1h=900)])
+        self.assertEqual(_backfill_cache_1h(conn, [str(self.filepath)]), 1)
+        value = conn.execute(
+            "SELECT cache_creation_1h_tokens FROM turns WHERE message_id = 'msg-1'").fetchone()[0]
+        conn.close()
+        self.assertEqual(value, 500)
+
+
+class TestRepairUnknownProjects(unittest.TestCase):
+    """Sessions an older build stored as project 'unknown' are renamed from
+    their turns' cwd on the next scan, with no file re-read."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        self.db_path = Path(self.tmpdir) / "usage.db"
+        conn = get_db(self.db_path)
+        init_db(conn)
+        for sid in ("s-fixable", "s-no-cwd", "s-named"):
+            upsert_sessions(conn, [{
+                "session_id": sid,
+                "project_name": "user/kept" if sid == "s-named" else "unknown",
+                "first_timestamp": "2026-11-20T09:00:00Z",
+                "last_timestamp": "2026-11-20T10:00:00Z",
+                "git_branch": "", "model": "claude-opus-5-5",
+                "total_input_tokens": 0, "total_output_tokens": 0,
+                "total_cache_read": 0, "total_cache_creation": 0, "turn_count": 0,
+            }])
+        insert_turns(conn, [
+            {"session_id": "s-fixable", "timestamp": "2026-11-20T09:30:00Z",
+             "model": "claude-opus-5-5", "input_tokens": 1, "output_tokens": 1,
+             "cache_read_tokens": 0, "cache_creation_tokens": 0, "tool_name": None,
+             "cwd": "/home/user/later", "message_id": "m2"},
+            {"session_id": "s-fixable", "timestamp": "2026-11-20T09:10:00Z",
+             "model": "claude-opus-5-5", "input_tokens": 1, "output_tokens": 1,
+             "cache_read_tokens": 0, "cache_creation_tokens": 0, "tool_name": None,
+             "cwd": "/home/user/first", "message_id": "m1"},
+            {"session_id": "s-no-cwd", "timestamp": "2026-11-20T09:10:00Z",
+             "model": "claude-opus-5-5", "input_tokens": 1, "output_tokens": 1,
+             "cache_read_tokens": 0, "cache_creation_tokens": 0, "tool_name": None,
+             "cwd": "", "message_id": "m3"},
+        ])
+        conn.commit()
+        conn.close()
+
+    def test_scan_renames_unknown_sessions_from_earliest_turn_cwd(self):
+        empty = Path(self.tmpdir) / "projects"
+        empty.mkdir()
+        scan(projects_dir=empty, db_path=self.db_path, verbose=False)
+        conn = sqlite3.connect(self.db_path)
+        names = dict(conn.execute("SELECT session_id, project_name FROM sessions"))
+        conn.close()
+        self.assertEqual(names["s-fixable"], "user/first")
+        self.assertEqual(names["s-no-cwd"], "unknown")   # nothing to go on
+        self.assertEqual(names["s-named"], "user/kept")  # never touched
+
+
+class TestScanFileBoundaries(unittest.TestCase):
+    def test_scan_leaves_newline_appended_after_eof_for_next_scan(self):
+        from scanner import _complete_lines
+
+        for incremental in (False, True):
+            with self.subTest(incremental=incremental), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                transcript = root / "session.jsonl"
+                db = root / "usage.db"
+                first = _make_assistant_record(input_tokens=100) + "\n"
+                second = _make_assistant_record(input_tokens=200)
+                third = _make_assistant_record(input_tokens=300) + "\n"
+                transcript.write_bytes(first.encode("utf-8"))
+
+                def scan_fixture():
+                    return scan(projects_dirs=[root], db_path=db, verbose=False)
+
+                if incremental:
+                    scan_fixture()
+                with transcript.open("ab") as writer:
+                    writer.write(second.encode("utf-8"))
+
+                def append_after_yield(stream):
+                    for number, line in _complete_lines(stream):
+                        yield number, line
+                        if not line.endswith("\n"):
+                            # The parser consumed the EOF record. The writer now terminates it.
+                            with transcript.open("ab") as writer:
+                                writer.write(b"\n")
+
+                # The unseeded scan uses parse_jsonl_file. The seeded scan resumes its cursor.
+                with mock.patch("scanner._complete_lines", side_effect=append_after_yield):
+                    scan_fixture()
+                self.assertEqual(transcript.read_bytes(), (first + second + "\n").encode("utf-8"))
+
+                conn = get_db(db)
+                try:
+                    cursor = conn.execute("SELECT lines FROM processed_files").fetchone()[0]
+                    with transcript.open("ab") as writer:
+                        writer.write(third.encode("utf-8"))
+                    scan_fixture()
+                    turns = conn.execute("SELECT input_tokens FROM turns ORDER BY id").fetchall()
+                    self.assertEqual([turn[0] for turn in turns], [100, 200, 300])
+                    self.assertEqual(cursor, 2)
+                    self.assertEqual(conn.execute("SELECT lines FROM processed_files").fetchone()[0], 3)
+                    self.assertEqual(scan_fixture()["skipped"], 1)
+                finally:
+                    conn.close()
+
+    def test_parse_jsonl_file_counts_complete_final_object_at_eof(self):
+        with tempfile.TemporaryDirectory() as work:
+            transcript = Path(work) / "session.jsonl"
+            first = _make_assistant_record(message_id="first") + "\n"
+            second = _make_assistant_record(message_id="second")
+            for tail, expected_lines, expected_ids in (
+                (second, 2, ["first", "second"]),
+                (second[:-1], 1, ["first"]),
+                ("[]", 1, ["first"]),
+            ):
+                with self.subTest(tail=expected_ids, lines=expected_lines):
+                    transcript.write_bytes((first + tail).encode("utf-8"))
+                    _, turns, _, line_count = parse_jsonl_file(transcript)
+                    self.assertEqual(line_count, expected_lines)
+                    self.assertEqual([turn["message_id"] for turn in turns], expected_ids)
+
+    def test_scan_counts_complete_eof_record_once_across_later_append(self):
+        for already_scanned in (False, True):
+            for append_record in (False, True):
+                with self.subTest(already_scanned=already_scanned, append_record=append_record), \
+                     tempfile.TemporaryDirectory() as work:
+                    root = Path(work)
+                    transcript = root / "session.jsonl"
+                    db = root / "usage.db"
+
+                    def scan_fixture():
+                        return scan(projects_dirs=[root], db_path=db, verbose=False)
+
+                    def state():
+                        conn = get_db(db)
+                        try:
+                            lines = conn.execute("SELECT lines FROM processed_files").fetchone()[0]
+                            turns = conn.execute("SELECT input_tokens FROM turns ORDER BY id").fetchall()
+                            session = conn.execute("SELECT total_input_tokens, turn_count FROM sessions").fetchone()
+                            return lines, [turn[0] for turn in turns], tuple(session)
+                        finally:
+                            conn.close()
+
+                    # Missing message IDs ensure cursor handling alone prevents a replay.
+                    transcript.write_bytes((_make_assistant_record(input_tokens=100) + "\n").encode("utf-8"))
+                    if already_scanned:
+                        scan_fixture()
+                    with transcript.open("ab") as f:
+                        f.write(_make_assistant_record(input_tokens=200).encode("utf-8"))
+                    self.assertEqual(scan_fixture()["turns"], 1 if already_scanned else 2)
+                    self.assertEqual(state(), (2, [100, 200], (300, 2)))
+                    self.assertEqual(scan_fixture()["skipped"], 1)
+
+                    before_append = transcript.stat()
+                    with transcript.open("ab") as f:
+                        f.write(b"\n")
+                        if append_record:
+                            f.write(_make_assistant_record(input_tokens=300).encode("utf-8"))
+                    os.utime(transcript, ns=(before_append.st_atime_ns, before_append.st_mtime_ns))
+                    self.assertEqual(scan_fixture()["turns"], int(append_record))
+                    self.assertEqual(scan_fixture()["skipped"], 1)
+                    expected = (3, [100, 200, 300], (600, 3)) if append_record else (2, [100, 200], (300, 2))
+                    self.assertEqual(state(), expected)
+
+    def test_partial_final_line_is_ingested_once_after_completion(self):
+        for already_scanned in (False, True):
+            with self.subTest(already_scanned=already_scanned), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                transcript = root / "session.jsonl"
+                db = root / "usage.db"
+                initial = _make_assistant_record(message_id="first") + "\n"
+                second = _make_assistant_record(message_id="second")
+                transcript.write_bytes(initial.encode("utf-8"))
+
+                def scan_fixture():
+                    return scan(projects_dirs=[root], db_path=db, verbose=False)
+
+                if already_scanned:
+                    scan_fixture()
+                with transcript.open("ab") as f:
+                    f.write(second[:-5].encode("utf-8"))
+                scan_fixture()
+                incomplete = transcript.stat()
+                if already_scanned:
+                    # More bytes arrived, but the final object is still missing its closing brace.
+                    with transcript.open("ab") as f:
+                        f.write(second[-5:-1].encode("utf-8"))
+                    os.utime(transcript, ns=(incomplete.st_atime_ns, incomplete.st_mtime_ns))
+                    scan_fixture()
+                conn = get_db(db)
+                try:
+                    partial_lines = conn.execute("SELECT lines FROM processed_files").fetchone()[0]
+                    partial_turns = conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0]
+                finally:
+                    conn.close()
+
+                with transcript.open("ab") as f:
+                    f.write(((second[-1:] if already_scanned else second[-5:]) + "\r\n").encode("utf-8"))
+                os.utime(transcript, ns=(incomplete.st_atime_ns, incomplete.st_mtime_ns))
+                scan_fixture()
+                self.assertEqual(scan_fixture()["skipped"], 1)
+                conn = get_db(db)
+                try:
+                    self.assertEqual(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 2)
+                    self.assertEqual(conn.execute("SELECT lines FROM processed_files").fetchone()[0], 2)
+                    self.assertEqual(conn.execute("SELECT turn_count FROM sessions").fetchone()[0], 2)
+                finally:
+                    conn.close()
+                self.assertEqual((partial_lines, partial_turns), (1, 1))
+
+    def test_add_column_ignores_only_a_concurrent_add_of_that_column(self):
+        with tempfile.TemporaryDirectory() as work:
+            db = Path(work) / "usage.db"
+            first = get_db(db)
+            second = get_db(db)
+            try:
+                first.execute("CREATE TABLE fixture (id INTEGER)")
+                proxy = mock.Mock()
+
+                def execute(sql):
+                    if sql.startswith("ALTER TABLE") and "usage_count" in sql:
+                        second.execute("ALTER TABLE fixture ADD COLUMN usage_count INTEGER")
+                    return first.execute(sql)
+
+                proxy.execute.side_effect = execute
+                self.assertFalse(_ensure_column(proxy, "fixture", "usage_count", "INTEGER"))
+                self.assertFalse(_ensure_column(first, "fixture", "usage_count", "INTEGER"))
+                with self.assertRaises(sqlite3.OperationalError):
+                    _ensure_column(first, "missing_table", "usage_count", "INTEGER")
+            finally:
+                first.close()
+                second.close()
+
 
 
 class StubResolver:
@@ -748,6 +1543,53 @@ class TestBackfillAccounts(unittest.TestCase):
         first = backfill_accounts(self.conn, resolver)
         second = backfill_accounts(self.conn, resolver)
         self.assertEqual((first, second), (1, 0))
+
+    def test_never_attributes_codex_rows(self):
+        self.conn.execute(
+            "INSERT INTO sessions (session_id, first_timestamp, source) VALUES ('c1', ?, 'codex')",
+            ("2026-07-10T00:00:00Z",))
+        self.conn.execute(
+            "INSERT INTO turns (session_id, timestamp, message_id, source) VALUES ('c1', ?, 'cm1', 'codex')",
+            ("2026-07-10T00:00:00Z",))
+        backfill_accounts(self.conn, StubResolver({"c1": "a@example.com"}))
+        self.assertEqual(self.account_of_turns("c1"), [None])
+
+
+class TestAttributeSkipsCodex(unittest.TestCase):
+    def test_codex_rows_get_no_account_even_when_resolvable(self):
+        sessions = [{"session_id": "x", "source": "codex"}, {"session_id": "x", "source": "claude"}]
+        turns = [{"session_id": "x", "source": "codex"}, {"session_id": "x"}]
+        s, t = accounts_mod.attribute(sessions, turns, StubResolver({"x": "a@example.com"}))
+        self.assertEqual([r["account"] for r in s], [None, "a@example.com"])
+        self.assertEqual([r["account"] for r in t], [None, "a@example.com"])
+
+
+class TestAccountColumnSurvivesSourceMigration(unittest.TestCase):
+    """init_db rebuilds a pre-Codex sessions table; stored accounts must survive."""
+
+    def test_pre_codex_sessions_keep_their_account(self):
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        self.addCleanup(os.unlink, tmp.name)
+        conn = sqlite3.connect(tmp.name)
+        conn.executescript("""
+            CREATE TABLE sessions (
+                session_id TEXT PRIMARY KEY, project_name TEXT,
+                first_timestamp TEXT, last_timestamp TEXT, git_branch TEXT,
+                total_input_tokens INTEGER DEFAULT 0, total_output_tokens INTEGER DEFAULT 0,
+                total_cache_read INTEGER DEFAULT 0, total_cache_creation INTEGER DEFAULT 0,
+                model TEXT, turn_count INTEGER DEFAULT 0, account TEXT);
+            INSERT INTO sessions (session_id, project_name, account)
+                VALUES ('s1', 'u/p', 'a@example.com');
+        """)
+        conn.commit()
+        conn.close()
+        conn = get_db(Path(tmp.name))
+        init_db(conn)
+        row = conn.execute("SELECT account, source FROM sessions WHERE session_id = 's1'").fetchone()
+        conn.close()
+        self.assertEqual((row["account"], row["source"]), ("a@example.com", "claude"))
+
 
 
 if __name__ == "__main__":

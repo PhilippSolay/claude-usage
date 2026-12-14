@@ -2,9 +2,18 @@ import * as vscode from "vscode";
 import * as path from "node:path";
 import { locatePython } from "./python-locator";
 import { resolveInstallMode, dashboardSpawnArgs, InstallMode } from "./install-mode";
-import { resolvePort } from "./port-allocator";
+import { resolveStablePort } from "./port-allocator";
 import { ServerManager, OutputSink } from "./server-manager";
 import { DashboardSidebar } from "./sidebar";
+import { DashboardTelemetry } from "./telemetry";
+
+/**
+ * workspaceState key holding the last port the dashboard bound to. Reused on the
+ * next launch so the iframe origin (and thus its localStorage: collapsed-section
+ * state + the update-check cache) survives window reloads. Per-workspace so two
+ * windows don't fight over one port.
+ */
+const LAST_PORT_KEY = "claudeUsage.lastPort";
 
 /**
  * Lifecycle owner for the extension. Held as a module-level singleton so
@@ -25,12 +34,13 @@ class Extension {
   constructor(context: vscode.ExtensionContext) {
     this.context = context;
     this.output = vscode.window.createOutputChannel("Claude Usage");
+    const telemetry = new DashboardTelemetry(context);
     // The sidebar invokes onShow when VS Code reveals the webview — that's
     // when the user clicked the activity-bar icon, so it's the right moment
     // to spawn the server. openDashboard() coalesces repeat calls.
     this.sidebar = new DashboardSidebar(() => {
       void this.openDashboard();
-    }, context.extensionUri);
+    }, context.extensionUri, () => telemetry.reportDashboardOpened());
 
     context.subscriptions.push(
       this.output,
@@ -106,14 +116,19 @@ class Extension {
       return;
     }
 
-    const port = await resolvePort(configuredPort, host);
+    // Reuse the last port when it's still free so the embedded dashboard's
+    // localStorage (which is keyed by the iframe's http://host:port origin)
+    // persists across window reloads instead of resetting every launch.
+    const savedPort = this.context.workspaceState.get<number>(LAST_PORT_KEY);
+    const port = await resolveStablePort(configuredPort, savedPort, host);
+    void this.context.workspaceState.update(LAST_PORT_KEY, port);
     const url = `http://${host}:${port}/`;
-    // Probe a dashboard-specific endpoint so we don't get fooled by some
-    // other localhost service listening on the same port.
-    const probeUrl = `http://${host}:${port}/api/data`;
     // --no-browser: the dashboard is embedded in the webview, so the bundled
     // cli.py must not also pop a system browser (it does by default for CLI users).
-    const spawnArgs = dashboardSpawnArgs(mode, python, ["--no-browser", "--host", host, "--port", String(port)]);
+    // --surface vscode: tells the dashboard it's embedded so its footer shows the
+    // version only — no "get the extension" promo (we're already in it) and no
+    // GitHub update check (VS Code updates the extension itself).
+    const spawnArgs = dashboardSpawnArgs(mode, python, ["--no-browser", "--host", host, "--port", String(port), "--surface", "vscode"]);
     if (!spawnArgs) {
       const msg = "Could not assemble a valid command to spawn the dashboard.";
       this.output.appendLine(msg);
@@ -128,8 +143,10 @@ class Extension {
     const manager = new ServerManager({
       command: spawnArgs.command,
       args: spawnArgs.args,
-      url: probeUrl,
+      url,
       output: this.toSink(),
+      // Allow time for Python to start and bind on slower machines.
+      readinessTimeoutMs: 20_000,
     });
     this.server = manager;
     try {
@@ -138,10 +155,15 @@ class Extension {
     } catch (err) {
       const msg = `Failed to start dashboard: ${(err as Error).message}`;
       this.output.appendLine(msg);
-      this.sidebar.setStatus(msg);
-      vscode.window.showErrorMessage(msg);
+      this.sidebar.setError(msg);
       manager.dispose();
       if (this.server === manager) this.server = undefined;
+      // Offer a one-click retry (and log access) rather than making the user
+      // hunt for the command palette. The sidebar also shows a Retry button.
+      void vscode.window.showErrorMessage(msg, "Retry", "Show Logs").then((choice) => {
+        if (choice === "Retry") void this.openDashboard();
+        else if (choice === "Show Logs") this.output.show();
+      });
     }
   }
 

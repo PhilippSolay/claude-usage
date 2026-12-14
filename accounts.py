@@ -194,11 +194,20 @@ class AccountResolver:
 
 
 def attribute(sessions, turns, resolver):
-    """Stamp sessions and turns with their account. Returns new lists."""
+    """Stamp Claude sessions and turns with their account. Returns new lists.
+
+    Only Claude Code rows are attributed: Codex sessions have no session-env
+    marker, and the sole-account rule would wrongly hand them to a Claude
+    account, so they stay None.
+    """
+    def key(row):
+        return (row.get("source", "claude"), row["session_id"])
+
     by_session = {
-        s["session_id"]: resolver.for_session(s["session_id"], s.get("first_timestamp"))
+        key(s): (resolver.for_session(s["session_id"], s.get("first_timestamp"))
+                 if s.get("source", "claude") == "claude" else None)
         for s in sessions
     }
-    stamped_sessions = [{**s, "account": by_session.get(s["session_id"])} for s in sessions]
-    stamped_turns = [{**t, "account": by_session.get(t["session_id"])} for t in turns]
+    stamped_sessions = [{**s, "account": by_session.get(key(s))} for s in sessions]
+    stamped_turns = [{**t, "account": by_session.get(key(t))} for t in turns]
     return stamped_sessions, stamped_turns
